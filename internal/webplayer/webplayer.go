@@ -26,7 +26,7 @@ var pageContent embed.FS
 
 const (
 	audioPacketMilliseconds = 20
-	clientAudioQueueSize    = 4
+	clientAudioQueueSize    = 32
 	clientControlQueueSize  = 8
 	clientWriteTimeout      = 2 * time.Second
 )

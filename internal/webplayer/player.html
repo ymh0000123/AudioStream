@@ -111,7 +111,12 @@
 <script>
 const $ = id => document.getElementById(id);
 let ws, audioCtx, gainNode, analyser, audioFormat, nextPlayTime = 0, connected = false;
-const scheduledSources = new Set(), targetBufferSeconds = .015, maxBufferSeconds = .1;
+const scheduledSources = new Set(), targetBufferSeconds = .12, maxBufferSeconds = 2.0;
+// 漂移消化：捕获声卡与回放声卡物理时钟不一致 → 缓冲深度单向慢漂。
+// 不攒到硬阈值再一刀清队列（可听断音），而是每个包按当前偏离量悄悄推进/回拨 nextPlayTime，
+// 把漂移摊成单包内不可察觉的亚毫秒级调整。死区避免在目标附近做无谓抖动。
+const driftCorrectMaxSeconds = .002;   // 单包最多修正 2ms，超出按此限幅
+const driftCorrectDeadbandSeconds = .02; // 缓冲深度偏离 target 20ms 内不修正
 let receivedBytes = 0, connectedAt = 0, currentState = { playing:false, position:0, duration:0 }, seeking = false;
 const bars = Array.from({length:28}, () => { const b=document.createElement('i'); b.className='meter-bar'; $('meters').append(b); return b; });
 
@@ -160,7 +165,17 @@ function receivePCM(data) {
   if (!Number.isInteger(frames) || frames<1) return;
   const buffer=audioCtx.createBuffer(audioFormat.channels,frames,audioFormat.sample_rate);
   const view=new DataView(data); for(let channel=0; channel<audioFormat.channels; channel++){ const channelData=buffer.getChannelData(channel); for(let frame=0;frame<frames;frame++){ const offset=(frame*audioFormat.channels+channel)*bytesPerSample; channelData[frame]=bytesPerSample===1 ? (view.getUint8(offset)-128)/128 : view.getInt16(offset,true)/32768; } }
-  const source=audioCtx.createBufferSource(); source.buffer=buffer; source.connect(analyser); const now=audioCtx.currentTime; if (nextPlayTime-now>maxBufferSeconds) clearPlaybackQueue(); nextPlayTime=Math.max(nextPlayTime,audioCtx.currentTime+targetBufferSeconds); source.onended=()=>scheduledSources.delete(source); scheduledSources.add(source); source.start(nextPlayTime); nextPlayTime+=buffer.duration;
+  const source=audioCtx.createBufferSource(); source.buffer=buffer; source.connect(analyser); const now=audioCtx.currentTime;
+  if (nextPlayTime-now>maxBufferSeconds) { clearPlaybackQueue(); nextPlayTime=now+targetBufferSeconds; }
+  else if (nextPlayTime<now) { nextPlayTime=now; }
+  else { // 温和消化漂移：把缓冲深度向 target 拉，避免单向慢漂触到硬阈值
+    const drift = (nextPlayTime-now) - targetBufferSeconds;
+    if (Math.abs(drift) > driftCorrectDeadbandSeconds) {
+      const corr = Math.sign(drift) * Math.min(Math.abs(drift), driftCorrectMaxSeconds);
+      nextPlayTime += corr;
+    }
+  }
+  source.onended=()=>scheduledSources.delete(source); scheduledSources.add(source); source.start(nextPlayTime); nextPlayTime+=buffer.duration;
   receivedBytes+=data.byteLength; updateStats();
 }
 function updateStats() { const elapsed=Math.max((Date.now()-connectedAt)/1000,.1), buffered=Math.max(0,nextPlayTime-audioCtx.currentTime); $('received').textContent=receivedBytes>1048576 ? (receivedBytes/1048576).toFixed(2)+' MB' : (receivedBytes/1024).toFixed(1)+' KB'; $('rate').textContent=(receivedBytes/elapsed/1024).toFixed(0)+' KB/s'; $('buffer').textContent=Math.round(buffered*1000)+' ms'; }

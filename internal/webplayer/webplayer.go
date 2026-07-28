@@ -6,6 +6,7 @@ import (
 	"context"
 	"embed"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"log"
 	"math"
@@ -25,7 +26,7 @@ import (
 var pageContent embed.FS
 
 const (
-	audioPacketMilliseconds = 20
+	audioPacketMilliseconds = 10
 	clientAudioQueueSize    = 32
 	clientControlQueueSize  = 8
 	clientWriteTimeout      = 2 * time.Second
@@ -37,9 +38,24 @@ type outboundMessage struct {
 	data        []byte
 }
 
+// ingestItem 是捕获线程投递给处理线程的一个音频块，
+// at 为 Submit 时刻（UnixNano），用于统计入队等待与内部总延迟。
+type ingestItem struct {
+	buf []byte
+	at  int64
+}
+
+// audioFrame 是排入客户端发送队列的一个音频包。
+// originNano 为该包首个采样离开声卡的估算时刻，enqueuedNano 为入队时刻。
+type audioFrame struct {
+	data         []byte
+	originNano   int64
+	enqueuedNano int64
+}
+
 type clientConnection struct {
 	conn      *websocket.Conn
-	audio     chan []byte
+	audio     chan audioFrame
 	control   chan outboundMessage
 	done      chan struct{}
 	closeOnce sync.Once
@@ -58,6 +74,10 @@ type Hub struct {
 	accMu     sync.Mutex
 	convBuf   []byte // 格式转换缓冲区
 
+	// 以下两项由 accMu 保护，用于统计分包等待与内部总延迟：
+	accumReadyNano  int64 // 累积缓冲首字节可发送的时刻
+	accumOriginNano int64 // 累积缓冲首字节离开声卡的估算时刻
+
 	clientFormats map[*websocket.Conn]capture.Format // 每个客户端独立请求的目标格式
 	clientFmtMu   sync.RWMutex
 
@@ -66,9 +86,11 @@ type Hub struct {
 	ctx                   context.Context
 	cancel                context.CancelFunc
 
-	ingest   chan []byte   // 捕获线程 → 处理线程的音频队列
-	bufPool  sync.Pool     // 复用 []byte，消除 Submit 的每次分配
-	procDone chan struct{} // 处理 goroutine 退出信号
+	ingest   chan ingestItem // 捕获线程 → 处理线程的音频队列
+	bufPool  sync.Pool       // 复用 []byte，消除 Submit 的每次分配
+	procDone chan struct{}   // 处理 goroutine 退出信号
+
+	lat latencyTracker // 内部各阶段延迟统计（-log latency / /stats）
 }
 
 // NewHub 创建新的 Web 播放中心
@@ -97,12 +119,14 @@ func NewHub(format capture.Format) *Hub {
 		addr:     ":8080",
 		ctx:      ctx,
 		cancel:   cancel,
-		ingest:   make(chan []byte, ingestQueueSize),
+		ingest:   make(chan ingestItem, ingestQueueSize),
 		procDone: make(chan struct{}),
 	}
 	// 启动独立处理 goroutine：所有格式转换与广播都在此线程执行，
 	// 与 COM 锁定的捕获线程解耦，避免转换 CPU/GC 停顿拖慢 WASAPI 读取。
 	go h.processLoop()
+	// 内部延迟聚合：每个窗口输出一次（-log latency）并刷新 /stats 快照。
+	go h.latencyReportLoop()
 	return h
 }
 
@@ -117,8 +141,13 @@ func (h *Hub) Submit(src []byte) {
 	b := h.getBuf(len(src))
 	copy(b, src)
 
+	// 记录提交时刻：既是入队等待的起点，也用于统计相邻两次捕获的间隔。
+	now := time.Now().UnixNano()
+	h.lat.noteSubmit(now)
+	item := ingestItem{buf: b, at: now}
+
 	select {
-	case h.ingest <- b:
+	case h.ingest <- item:
 		return
 	default:
 	}
@@ -126,12 +155,14 @@ func (h *Hub) Submit(src []byte) {
 	// 处理线程落后：丢弃最旧一包并归还池，再尝试入队。
 	select {
 	case old := <-h.ingest:
-		h.putBuf(old)
+		h.lat.ingestDropped.Add(1)
+		h.putBuf(old.buf)
 	default:
 	}
 	select {
-	case h.ingest <- b:
+	case h.ingest <- item:
 	default:
+		h.lat.ingestDropped.Add(1)
 		h.putBuf(b)
 	}
 }
@@ -164,23 +195,30 @@ func (h *Hub) processLoop() {
 			// 排空剩余队列，尽量不丢关机前的音频。
 			for {
 				select {
-				case b := <-h.ingest:
-					h.Broadcast(b)
-					h.putBuf(b)
+				case item := <-h.ingest:
+					h.broadcast(item.buf, item.at)
+					h.putBuf(item.buf)
 				default:
 					h.Flush()
 					return
 				}
 			}
-		case b := <-h.ingest:
-			h.Broadcast(b)
-			h.putBuf(b)
+		case item := <-h.ingest:
+			h.broadcast(item.buf, item.at)
+			h.putBuf(item.buf)
 		}
 	}
 }
 
-// Broadcast 向所有连接的 WebSocket 客户端广播音频数据
+// Broadcast 向所有连接的 WebSocket 客户端广播音频数据。
+// 延迟统计以调用时刻为管线起点；来自捕获线程的数据请走 Submit（起点更准确）。
 func (h *Hub) Broadcast(data []byte) {
+	h.broadcast(data, time.Now().UnixNano())
+}
+
+// broadcast 是广播实现，submitAt 为该数据块离开捕获层的时刻（UnixNano），
+// 用于串起「采集 → 入队 → 转换 → 分包 → 写出」的内部延迟统计。
+func (h *Hub) broadcast(data []byte, submitAt int64) {
 	h.mu.RLock()
 	hasClients := len(h.clients) > 0
 	h.mu.RUnlock()
@@ -195,17 +233,32 @@ func (h *Hub) Broadcast(data []byte) {
 
 	h.lastNonSilentUnixNano.Store(time.Now().UnixNano())
 
+	// 内部延迟起点：块内首个采样离开声卡的时刻 ≈ 提交时刻 - 该块的音频时长。
+	blockDur := blockDuration(len(data), h.format)
+	h.lat.captureBlock.observe(blockDur)
+	if submitAt > 0 {
+		h.lat.ingestQueue.observe(time.Since(time.Unix(0, submitAt)))
+	}
+	originNano := submitAt - int64(blockDur)
+	convStart := time.Now()
+
 	// 如果源数据是 32-bit float，转换为 16-bit int
 	if h.format.BitsPerSample == 32 {
 		logx.Debugf("webplayer", "WebPlayer: 32-bit → 16-bit 转换 %d 字节", len(data))
 		data = h.convert32bitTo16bit(data)
 	}
 
-	// 固定按 20ms 分包，在低延迟和调度稳定性之间取平衡。
+	// 固定按 10ms 分包：与 WASAPI 共享模式 10ms 周期对齐，每块到达即发送，消除分包等待。
 	h.accMu.Lock()
+	readyNano := time.Now().UnixNano()
+	if len(h.accumBuf) == 0 || h.accumReadyNano == 0 {
+		h.accumReadyNano = readyNano
+		h.accumOriginNano = originNano
+	}
 	h.accumBuf = append(h.accumBuf, data...)
 	accLen := len(h.accumBuf)
 	targetSize := audioPacketSize(h.webFormat)
+	h.lat.convert.observe(time.Since(convStart))
 	logx.Debugf("webplayer", "WebPlayer: 累积缓冲 %d/%d 字节 (目标 %d)", accLen, cap(h.accumBuf), targetSize)
 	if targetSize <= 0 || accLen < targetSize {
 		h.accMu.Unlock()
@@ -221,10 +274,26 @@ func (h *Hub) Broadcast(data []byte) {
 	remaining := accLen - packetCount*targetSize
 	copy(h.accumBuf[:remaining], h.accumBuf[packetCount*targetSize:])
 	h.accumBuf = h.accumBuf[:remaining]
+	firstOrigin := h.accumOriginNano
+	holdSince := h.accumReadyNano
+	packetDur := int64(blockDuration(targetSize, h.webFormat))
+	if remaining > 0 {
+		// 剩余字节几乎总来自本次提交：可发送时刻取当前，起点按已发出的包时长顺延。
+		h.accumReadyNano = readyNano
+		h.accumOriginNano = firstOrigin + int64(packetCount)*packetDur
+	} else {
+		h.accumReadyNano = 0
+		h.accumOriginNano = 0
+	}
 	h.accMu.Unlock()
 
-	for _, packet := range packets {
-		h.broadcastPCM(packet)
+	// 分包等待：首个包的字节从可发送到真正凑够一包所等的时间。
+	if holdSince > 0 {
+		h.lat.packetize.observe(time.Since(time.Unix(0, holdSince)))
+	}
+
+	for i, packet := range packets {
+		h.broadcastPCM(packet, firstOrigin+int64(i)*packetDur)
 	}
 }
 
@@ -242,17 +311,23 @@ func (h *Hub) snapshotClients() []*clientConnection {
 	return clients
 }
 
-func (h *Hub) broadcastPCM(data []byte) {
+// broadcastPCM 把一个已分包的 PCM 包按各客户端格式转换后排入其发送队列。
+// originNano 为包内首个采样离开声卡的估算时刻，随包传递到写线程结算总延迟。
+func (h *Hub) broadcastPCM(data []byte, originNano int64) {
 	clients := h.snapshotClients()
 	logx.Debugf("webplayer", "WebPlayer: 广播 %d 字节到 %d 个客户端", len(data), len(clients))
 	for _, client := range clients {
 		clientFmt := h.getClientFormat(client.conn)
 		clientData := h.applyFormatConversion(data, h.webFormat, clientFmt)
-		h.enqueueAudio(client, clientData)
+		h.enqueueAudio(client, audioFrame{
+			data:         clientData,
+			originNano:   originNano,
+			enqueuedNano: time.Now().UnixNano(),
+		})
 	}
 }
 
-func (h *Hub) enqueueAudio(client *clientConnection, data []byte) {
+func (h *Hub) enqueueAudio(client *clientConnection, frame audioFrame) {
 	select {
 	case <-client.done:
 		return
@@ -260,7 +335,7 @@ func (h *Hub) enqueueAudio(client *clientConnection, data []byte) {
 	}
 
 	select {
-	case client.audio <- data:
+	case client.audio <- frame:
 		return
 	default:
 	}
@@ -268,11 +343,13 @@ func (h *Hub) enqueueAudio(client *clientConnection, data []byte) {
 	// 客户端落后时丢弃最旧音频，保持接近实时而不是继续累积延迟。
 	select {
 	case <-client.audio:
+		h.lat.clientDropped.Add(1)
 	default:
 	}
 	select {
-	case client.audio <- data:
+	case client.audio <- frame:
 	default:
+		h.lat.clientDropped.Add(1)
 	}
 }
 
@@ -302,6 +379,8 @@ func (h *Hub) enqueueControl(client *clientConnection, messageType int, data []b
 func (h *Hub) clientWriter(client *clientConnection) {
 	for {
 		var msg outboundMessage
+		var frame audioFrame
+		isAudio := false
 		select {
 		case <-client.done:
 			return
@@ -311,13 +390,20 @@ func (h *Hub) clientWriter(client *clientConnection) {
 			case <-client.done:
 				return
 			case msg = <-client.control:
-			case data := <-client.audio:
-				msg = outboundMessage{messageType: websocket.BinaryMessage, data: data}
+			case frame = <-client.audio:
+				msg = outboundMessage{messageType: websocket.BinaryMessage, data: frame.data}
+				isAudio = true
 			}
 		}
 
-		client.conn.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
-		if err := client.conn.WriteMessage(msg.messageType, msg.data); err != nil {
+		writeStart := time.Now()
+		client.conn.SetWriteDeadline(writeStart.Add(clientWriteTimeout))
+		err := client.conn.WriteMessage(msg.messageType, msg.data)
+		if isAudio {
+			// 音频包写完即结算：客户端队列等待、socket 写入耗时与内部总延迟。
+			h.lat.recordWrite(frame, writeStart, time.Now())
+		}
+		if err != nil {
 			log.Printf("[WebPlayer] WebSocket 发送失败: %v", err)
 			h.removeClient(client.conn)
 			return
@@ -550,15 +636,23 @@ func (h *Hub) IsStreamingAudio() bool {
 func (h *Hub) Flush() {
 	h.accMu.Lock()
 	data := h.accumBuf
+	origin := h.accumOriginNano
+	holdSince := h.accumReadyNano
 	h.accumBuf = nil
+	h.accumReadyNano = 0
+	h.accumOriginNano = 0
 	h.accMu.Unlock()
 
 	if len(data) == 0 {
 		return
 	}
 
+	if holdSince > 0 {
+		h.lat.packetize.observe(time.Since(time.Unix(0, holdSince)))
+	}
+
 	logx.Debugf("webplayer", "WebPlayer: Flush %d 字节到 %d 个客户端", len(data), h.ClientCount())
-	h.broadcastPCM(data)
+	h.broadcastPCM(data, origin)
 }
 
 // removeClient 移除并关闭连接
@@ -610,7 +704,7 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	// 注册客户端
 	client := &clientConnection{
 		conn:    conn,
-		audio:   make(chan []byte, clientAudioQueueSize),
+		audio:   make(chan audioFrame, clientAudioQueueSize),
 		control: make(chan outboundMessage, clientControlQueueSize),
 		done:    make(chan struct{}),
 	}
@@ -735,11 +829,21 @@ func (h *Hub) HandleIcon(w http.ResponseWriter, r *http.Request) {
 	w.Write(data)
 }
 
-// HandleStats 返回连接统计信息（JSON）
+// HandleStats 返回连接统计信息（JSON），latency 为最近一个窗口的内部延迟快照
 func (h *Hub) HandleStats(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprintf(w, `{"clients":%d,"format":"%s"}`,
-		h.ClientCount(), h.webFormat.String())
+	payload := struct {
+		Clients int             `json:"clients"`
+		Format  string          `json:"format"`
+		Latency LatencySnapshot `json:"latency"`
+	}{
+		Clients: h.ClientCount(),
+		Format:  h.webFormat.String(),
+		Latency: h.Latency(),
+	}
+	if err := json.NewEncoder(w).Encode(payload); err != nil {
+		logx.Debugf("webplayer", "WebPlayer: /stats 编码失败: %v", err)
+	}
 }
 
 // StartHTTPServer 启动 HTTP 服务器

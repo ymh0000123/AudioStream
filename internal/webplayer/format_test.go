@@ -52,9 +52,10 @@ func TestConvertSampleRateSupportsArbitraryRatios(t *testing.T) {
 	assertFrames(t, up, 0, 0, 1, 2, 2, 3)
 }
 
-func TestAudioPacketSizeIsTwentyMilliseconds(t *testing.T) {
+func TestAudioPacketSizeIsTenMilliseconds(t *testing.T) {
 	format := capture.Format{SampleRate: 48000, Channels: 2, BitsPerSample: 16}
-	if got, want := audioPacketSize(format), 3840; got != want {
+	// 48000 * 4 bytes/frame * 10ms / 1000 = 1920
+	if got, want := audioPacketSize(format), 1920; got != want {
 		t.Fatalf("audioPacketSize() = %d, want %d", got, want)
 	}
 }
@@ -62,19 +63,22 @@ func TestAudioPacketSizeIsTwentyMilliseconds(t *testing.T) {
 func TestEnqueueAudioDropsOldestPacket(t *testing.T) {
 	hub := &Hub{}
 	client := &clientConnection{
-		audio: make(chan []byte, 2),
+		audio: make(chan audioFrame, 2),
 		done:  make(chan struct{}),
 	}
 
-	hub.enqueueAudio(client, []byte{1})
-	hub.enqueueAudio(client, []byte{2})
-	hub.enqueueAudio(client, []byte{3})
+	hub.enqueueAudio(client, audioFrame{data: []byte{1}})
+	hub.enqueueAudio(client, audioFrame{data: []byte{2}})
+	hub.enqueueAudio(client, audioFrame{data: []byte{3}})
 
-	if got := (<-client.audio)[0]; got != 2 {
+	if got := (<-client.audio).data[0]; got != 2 {
 		t.Fatalf("first queued packet = %d, want 2", got)
 	}
-	if got := (<-client.audio)[0]; got != 3 {
+	if got := (<-client.audio).data[0]; got != 3 {
 		t.Fatalf("second queued packet = %d, want 3", got)
+	}
+	if dropped := hub.lat.clientDropped.Load(); dropped != 1 {
+		t.Fatalf("clientDropped = %d, want 1", dropped)
 	}
 }
 

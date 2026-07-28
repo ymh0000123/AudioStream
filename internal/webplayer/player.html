@@ -167,12 +167,12 @@ function receivePCM(data) {
   const view=new DataView(data); for(let channel=0; channel<audioFormat.channels; channel++){ const channelData=buffer.getChannelData(channel); for(let frame=0;frame<frames;frame++){ const offset=(frame*audioFormat.channels+channel)*bytesPerSample; channelData[frame]=bytesPerSample===1 ? (view.getUint8(offset)-128)/128 : view.getInt16(offset,true)/32768; } }
   const source=audioCtx.createBufferSource(); source.buffer=buffer; source.connect(analyser); const now=audioCtx.currentTime;
   if (nextPlayTime-now>maxBufferSeconds) { clearPlaybackQueue(); nextPlayTime=now+targetBufferSeconds; }
-  else if (nextPlayTime<now) { nextPlayTime=now; }
+  else if (nextPlayTime<now) { nextPlayTime=now+targetBufferSeconds; }
   else { // 温和消化漂移：把缓冲深度向 target 拉，避免单向慢漂触到硬阈值
     const drift = (nextPlayTime-now) - targetBufferSeconds;
     if (Math.abs(drift) > driftCorrectDeadbandSeconds) {
       const corr = Math.sign(drift) * Math.min(Math.abs(drift), driftCorrectMaxSeconds);
-      nextPlayTime += corr;
+      nextPlayTime -= corr;
     }
   }
   source.onended=()=>scheduledSources.delete(source); scheduledSources.add(source); source.start(nextPlayTime); nextPlayTime+=buffer.duration;

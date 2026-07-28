@@ -81,7 +81,20 @@ go build -ldflags="-s -w" -o server.exe ./cmd/server
 | `-device` | `""` | FFmpeg 音频设备名（留空自动检测） |
 | `-list-devices` | `false` | 列出 FFmpeg 可用音频设备并退出 |
 | `-buf` | `65536` | 音频缓冲区大小（字节） |
-| `-log` | `""` | 调试日志类别，逗号分隔：`wasapi,ffmpeg,webplayer,media,capture` 或 `all` |
+| `-log` | `""` | 调试日志类别，逗号分隔：`wasapi,ffmpeg,webplayer,media,capture,latency` 或 `all`。**启用后进入 debug 模式，只输出 `[DEBUG]` 行，软件正常日志被静音** |
+| `-log-normal` | `false` | debug 模式下一并输出软件正常日志（未启用 `-log` 时正常日志本就照常输出） |
+
+### 查看内部延迟
+
+`-log latency` 每 2 秒输出一行服务端管线的分段延迟（毫秒，avg/max）：
+
+```
+[DEBUG][latency] 内部延迟 avg/max(ms): 总 20.0/21.4 | 采集块 10.0/10.0 | 入队 0.00/0.02 |
+转换 0.00/0.00 | 分包 9.9/10.9 | 客户端队列 0.00/0.00 | 写出 0.05/0.55 |
+读取间隔 10.0/11.0 | 丢包 ingest=0 client=0 | 样本 100/2000ms
+```
+
+`总` 是逐包实测的「采样离开声卡 → WebSocket 写出完成」耗时，不含浏览器播放缓冲（那部分见网页上的「缓冲」）。同一份数据也在 `GET /stats` 的 `latency` 字段里，不开日志也能随时查。
 
 ## 项目结构
 

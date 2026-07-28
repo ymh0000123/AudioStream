@@ -91,6 +91,26 @@ Functions in `wasapi.go` **must** call `runtime.LockOSThread()` before `ole.CoIn
 | `-device` | `""` | FFmpeg device name (auto-detect if empty) |
 | `-list-devices` | `false` | List FFmpeg audio devices and exit |
 | `-buf` | `65536` | Audio buffer size (bytes) |
+| `-log` | `""` | Debug log categories: `all` or a comma list of `wasapi,ffmpeg,webplayer,media,capture,latency` |
+| `-log-normal` | `false` | Keep normal logs visible while `-log` is on |
+
+## Logging (two streams)
+
+`internal/logx` owns both streams; `main` no longer calls `log.SetPrefix/SetFlags` directly — it passes them via `logx.Config`.
+
+- **Debug** — `logx.Debugf(category, ...)`, gated per category by `-log`, always written to stderr.
+- **Normal** — plain `log.Printf` / `log.Println` anywhere in the tree. Enabling any `-log` category puts the process in debug mode and points the std logger at `io.Discard`, so normal logs (ours *and* third-party libs') vanish unless `-log-normal` is passed. Non-fatal error logs follow this same gate.
+- **Fatal** — use `logx.Fatalf`, never `log.Fatalf`: it bypasses the gate so a startup failure in debug mode can't become a silent `exit 1`.
+
+Banner / QR code / update notice / device list go through `fmt.Print*` to stdout and are unaffected by either switch — they are program UI, not logs.
+
+## Internal latency (`-log latency`)
+
+`internal/webplayer/latency.go` instruments the server-side pipeline. Every 2s window it aggregates avg/max per stage and prints one line when the `latency` category is on; the same snapshot is served as the `latency` field of `GET /stats`.
+
+Stages, in pipeline order: `capture_block` (audio duration of one `Read` block — the inherent device-buffer cost) → `ingest_queue` (capture → process goroutine) → `convert` (silence check + 32→16 bit + append) → `packetize` (waiting to fill a 20ms packet) → `client_queue` → `socket_write`. `total` is measured end to end per packet (device → `WriteMessage` returned) via a timestamp carried in `ingestItem.at` → `Hub.accumOriginNano` → `audioFrame.originNano`, so it is not the sum of the stage averages. `ingest_dropped` / `client_dropped` count packets dropped by the drop-oldest backpressure.
+
+Browser-side playback buffering is **not** included — that is the page's 「缓冲」 readout (`nextPlayTime - audioCtx.currentTime`).
 
 ## Git Workflow
 - No git repository detected. The project is a standalone working directory.

@@ -34,16 +34,21 @@ var (
 	device   = flag.String("device", "", "FFmpeg 音频设备名 (留空自动检测)")
 	listDev  = flag.Bool("list-devices", false, "列出 FFmpeg 可用音频设备后退出")
 	bufSize  = flag.Int("buf", 65536, "音频缓冲区大小 (默认 65536)")
-	showLog  = flag.String("log", "", "显示详细调试日志 (可选: all,wasapi,ffmpeg,webplayer,media,capture,逗号组合)")
+	showLog  = flag.String("log", "", "显示详细调试日志 (可选: all,wasapi,ffmpeg,webplayer,media,capture,latency,逗号组合)")
+	logNorm  = flag.Bool("log-normal", false, "启用 -log 时一并输出软件正常日志 (默认 debug 模式只输出调试日志)")
 )
 
 func main() {
 	flag.Parse()
 
-	logx.Init(*showLog)
-
-	log.SetFlags(log.Ldate | log.Ltime | log.Lmsgprefix)
-	log.SetPrefix("[AudioStream Server] ")
+	// 两路日志统一由 logx 配置：一旦启用 -log 即进入 debug 模式，
+	// 软件正常日志默认静音、只留 [DEBUG] 行，除非额外携带 -log-normal。
+	logx.Init(logx.Config{
+		Categories: *showLog,
+		ShowNormal: *logNorm,
+		Prefix:     "[AudioStream Server] ",
+		Flags:      log.Ldate | log.Ltime | log.Lmsgprefix,
+	})
 
 	fmt.Printf(`
   ╔══════════════════════════════════════════╗
@@ -70,7 +75,7 @@ func main() {
 	switch captureType {
 	case "ffmpeg":
 		if !capture.FFmpegAvailable() {
-			log.Fatalf("❌ %v", capture.ErrFFmpegNotFound)
+			logx.Fatalf("❌ %v", capture.ErrFFmpegNotFound)
 		}
 		logx.Debugf("ffmpeg", "FFmpeg 捕获模式, 设备参数: %q", *device)
 		log.Printf("正在初始化 FFmpeg 音频捕获 (设备: %s)...",
@@ -82,7 +87,7 @@ func main() {
 			}())
 		cap, err = capture.NewFFmpeg(*device)
 		if err != nil {
-			log.Fatalf("FFmpeg 音频捕获初始化失败: %v", err)
+			logx.Fatalf("FFmpeg 音频捕获初始化失败: %v", err)
 		}
 		log.Println("✅ FFmpeg 音频捕获已初始化")
 
@@ -92,7 +97,7 @@ func main() {
 		log.Println("正在初始化 WASAPI Loopback 音频捕获...")
 		cap, err = capture.NewLoopback()
 		if err != nil {
-			log.Fatalf("WASAPI 音频捕获初始化失败: %v", err)
+			logx.Fatalf("WASAPI 音频捕获初始化失败: %v", err)
 		}
 	}
 
@@ -116,7 +121,7 @@ func main() {
 
 		// 启动捕获（对于WASAPI，这会初始化COM并锁定OS线程）
 		if err := cap.Start(); err != nil {
-			log.Fatalf("音频捕获启动失败: %v", err)
+			logx.Fatalf("音频捕获启动失败: %v", err)
 		}
 		defer func() {
 			if err := cap.Stop(); err != nil {
@@ -354,13 +359,13 @@ func portInt(port string) int {
 // listFFmpegDevices 列出可用的 FFmpeg 音频设备
 func listFFmpegDevices() {
 	if !capture.FFmpegAvailable() {
-		log.Fatalf("❌ %v", capture.ErrFFmpegNotFound)
+		logx.Fatalf("❌ %v", capture.ErrFFmpegNotFound)
 	}
 
 	log.Println("正在扫描 FFmpeg 可用音频设备...")
 	devices, err := capture.ListFFmpegDevices()
 	if err != nil {
-		log.Fatalf("扫描失败: %v", err)
+		logx.Fatalf("扫描失败: %v", err)
 	}
 
 	fmt.Println()

@@ -259,16 +259,13 @@ func main() {
 			}
 			wasSilent = false
 
-			// 复制数据（Web 广播需要副本）
-			data := make([]byte, n)
-			copy(data, buf[:n])
-
-			// 广播到 Web 浏览器端
+			// 交给处理线程做转换与广播（Submit 内部拷贝到池化 buffer，非阻塞）。
+			// 捕获线程只保留 Read + 静音检测 + 入队，避免转换 CPU/GC 拖慢 WASAPI 读取。
 			if webHub != nil {
-				webHub.Broadcast(data)
+				webHub.Submit(buf[:n])
 			}
 
-			sentBytes += int64(len(data))
+			sentBytes += int64(n)
 			packets++
 
 			// 打印心跳日志（每 300 次读取约 3 秒）
@@ -285,18 +282,14 @@ func main() {
 	<-sigCh
 	log.Println("收到停止信号")
 
-	// 发送剩余的累积数据
-	if webHub != nil {
-		webHub.Flush()
-	}
-
 	// ========== 清理 ==========
 	log.Println()
 	log.Println("正在停止...")
 	close(done)
-	wg.Wait() // 等待捕获goroutine退出
+	wg.Wait() // 等待捕获goroutine退出（此后不再有 Submit）
 
 	if webHub != nil {
+		// Stop 内部会让处理线程排空 ingest 队列并刷出累积尾部，再关闭连接。
 		webHub.Stop()
 		webplayer.CloseSmtcDLL()
 	}

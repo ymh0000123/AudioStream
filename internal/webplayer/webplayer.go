@@ -29,6 +29,7 @@ const (
 	clientAudioQueueSize    = 32
 	clientControlQueueSize  = 8
 	clientWriteTimeout      = 2 * time.Second
+	ingestQueueSize         = 256 // 捕获→处理线程的队列深度，满时丢最旧保实时
 )
 
 type outboundMessage struct {
@@ -64,6 +65,10 @@ type Hub struct {
 	manuallyPaused        atomic.Bool  // 客户端通过浏览器手动暂停，覆盖音频检测
 	ctx                   context.Context
 	cancel                context.CancelFunc
+
+	ingest   chan []byte   // 捕获线程 → 处理线程的音频队列
+	bufPool  sync.Pool     // 复用 []byte，消除 Submit 的每次分配
+	procDone chan struct{} // 处理 goroutine 退出信号
 }
 
 // NewHub 创建新的 Web 播放中心
@@ -77,7 +82,7 @@ func NewHub(format capture.Format) *Hub {
 	logx.Debugf("webplayer", "WebPlayer: 源格式 %s, 浏览器格式 %s", format, webFmt)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Hub{
+	h := &Hub{
 		clients:       make(map[*websocket.Conn]*clientConnection),
 		clientFormats: make(map[*websocket.Conn]capture.Format),
 		format:        format,
@@ -89,15 +94,89 @@ func NewHub(format capture.Format) *Hub {
 			ReadBufferSize:  1024,
 			WriteBufferSize: 65536,
 		},
-		addr:   ":8080",
-		ctx:    ctx,
-		cancel: cancel,
+		addr:     ":8080",
+		ctx:      ctx,
+		cancel:   cancel,
+		ingest:   make(chan []byte, ingestQueueSize),
+		procDone: make(chan struct{}),
 	}
+	// 启动独立处理 goroutine：所有格式转换与广播都在此线程执行，
+	// 与 COM 锁定的捕获线程解耦，避免转换 CPU/GC 停顿拖慢 WASAPI 读取。
+	go h.processLoop()
+	return h
 }
 
 // Ctx 返回用于控制轮询goroutine的context
 func (h *Hub) Ctx() context.Context {
 	return h.ctx
+}
+
+// Submit 由捕获线程调用：把音频拷贝进池化 buffer 并非阻塞入队，交给处理线程。
+// 队列满时丢弃最旧一包以保持接近实时，绝不阻塞捕获线程（避免 WASAPI 丢帧）。
+func (h *Hub) Submit(src []byte) {
+	b := h.getBuf(len(src))
+	copy(b, src)
+
+	select {
+	case h.ingest <- b:
+		return
+	default:
+	}
+
+	// 处理线程落后：丢弃最旧一包并归还池，再尝试入队。
+	select {
+	case old := <-h.ingest:
+		h.putBuf(old)
+	default:
+	}
+	select {
+	case h.ingest <- b:
+	default:
+		h.putBuf(b)
+	}
+}
+
+// getBuf 从池中取一块容量 >= n 的 buffer，长度截为 n。
+func (h *Hub) getBuf(n int) []byte {
+	if v := h.bufPool.Get(); v != nil {
+		if b := v.([]byte); cap(b) >= n {
+			return b[:n]
+		}
+	}
+	return make([]byte, n)
+}
+
+// putBuf 归还 buffer 到池（按容量归还，便于后续复用）。
+func (h *Hub) putBuf(b []byte) {
+	if b == nil {
+		return
+	}
+	h.bufPool.Put(b[:cap(b)]) //nolint:staticcheck // 复用底层数组，无需指针语义
+}
+
+// processLoop 是唯一的处理线程：从 ingest 取音频，执行全部转换与广播。
+// ctx 取消时排空剩余队列并刷新累积尾部，再退出。
+func (h *Hub) processLoop() {
+	defer close(h.procDone)
+	for {
+		select {
+		case <-h.ctx.Done():
+			// 排空剩余队列，尽量不丢关机前的音频。
+			for {
+				select {
+				case b := <-h.ingest:
+					h.Broadcast(b)
+					h.putBuf(b)
+				default:
+					h.Flush()
+					return
+				}
+			}
+		case b := <-h.ingest:
+			h.Broadcast(b)
+			h.putBuf(b)
+		}
+	}
 }
 
 // Broadcast 向所有连接的 WebSocket 客户端广播音频数据
@@ -691,8 +770,11 @@ func (h *Hub) StartHTTPServer(addr string) error {
 
 // Stop 关闭 HTTP 服务器并取消所有轮询goroutine
 func (h *Hub) Stop() error {
-	// 取消媒体状态轮询goroutine
+	// 取消 context：触发媒体状态轮询与 processLoop 退出。
 	h.cancel()
+
+	// 等待处理线程排空 ingest 并刷出累积尾部，避免丢失关机前的音频。
+	<-h.procDone
 
 	for _, client := range h.snapshotClients() {
 		h.removeClient(client.conn)

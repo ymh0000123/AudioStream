@@ -59,6 +59,9 @@ type clientConnection struct {
 	control   chan outboundMessage
 	done      chan struct{}
 	closeOnce sync.Once
+	// resampler 为该客户端专属、有状态的抗混叠重采样器（懒创建，码率变化时重建）。
+	// 仅由处理线程（processLoop→broadcast→broadcastPCM）访问，无需加锁。
+	resampler *resampler
 }
 
 // Hub 管理 WebSocket 连接并将音频数据广播给所有连接的浏览器
@@ -87,6 +90,7 @@ type Hub struct {
 	cancel                context.CancelFunc
 
 	ingest   chan ingestItem // 捕获线程 → 处理线程的音频队列
+	flushCh  chan struct{}   // 捕获线程 → 处理线程的刷新信号（Flush 异步化，转换只在处理线程执行）
 	bufPool  sync.Pool       // 复用 []byte，消除 Submit 的每次分配
 	procDone chan struct{}   // 处理 goroutine 退出信号
 
@@ -120,6 +124,7 @@ func NewHub(format capture.Format) *Hub {
 		ctx:      ctx,
 		cancel:   cancel,
 		ingest:   make(chan ingestItem, ingestQueueSize),
+		flushCh:  make(chan struct{}, 1),
 		procDone: make(chan struct{}),
 	}
 	// 启动独立处理 goroutine：所有格式转换与广播都在此线程执行，
@@ -199,13 +204,17 @@ func (h *Hub) processLoop() {
 					h.broadcast(item.buf, item.at)
 					h.putBuf(item.buf)
 				default:
-					h.Flush()
+					h.flushAccum()
 					return
 				}
 			}
 		case item := <-h.ingest:
 			h.broadcast(item.buf, item.at)
 			h.putBuf(item.buf)
+		case <-h.flushCh:
+			// 捕获线程请求刷新累积尾部（静音切换时）。此处已在处理线程内，
+			// 直接执行，确保 resampler 等有状态转换只被本线程访问。
+			h.flushAccum()
 		}
 	}
 }
@@ -318,7 +327,7 @@ func (h *Hub) broadcastPCM(data []byte, originNano int64) {
 	logx.Debugf("webplayer", "WebPlayer: 广播 %d 字节到 %d 个客户端", len(data), len(clients))
 	for _, client := range clients {
 		clientFmt := h.getClientFormat(client.conn)
-		clientData := h.applyFormatConversion(data, h.webFormat, clientFmt)
+		clientData := h.convertForClient(client, data, clientFmt)
 		h.enqueueAudio(client, audioFrame{
 			data:         clientData,
 			originNano:   originNano,
@@ -511,9 +520,11 @@ func (h *Hub) SetClientBitrate(conn *websocket.Conn, bitrate int) {
 	log.Printf("[WebPlayer] 客户端码率已设置: %dkbps → %s", bitrate, target)
 }
 
-// applyFormatConversion 将 PCM data 从 src 格式转换为 dst 格式
-// 依次执行：采样率转换 → 声道混合 → 位深转换
-func (h *Hub) applyFormatConversion(data []byte, src, dst capture.Format) []byte {
+// convertForClient 将 webFormat 的 PCM 转换为该客户端的目标格式。
+// 采样率转换走客户端专属的有状态抗混叠重采样器（降采样前低通，消除混叠电音），
+// 声道/位深转换仍用无状态函数。仅在处理线程调用，client.resampler 无锁访问安全。
+func (h *Hub) convertForClient(client *clientConnection, data []byte, dst capture.Format) []byte {
+	src := h.webFormat
 	if src == dst || len(data) == 0 {
 		return data
 	}
@@ -521,9 +532,12 @@ func (h *Hub) applyFormatConversion(data []byte, src, dst capture.Format) []byte
 	result := data
 	cur := src
 
-	// 1. 采样率转换（抽取）
+	// 1. 采样率转换（有状态抗混叠重采样，跨包保持滤波器/相位）
 	if cur.SampleRate != dst.SampleRate && cur.SampleRate > 0 && dst.SampleRate > 0 {
-		result = convertSampleRate(result, cur.SampleRate, dst.SampleRate, cur.BytesPerFrame())
+		if client.resampler == nil || !client.resampler.matches(cur.SampleRate, dst.SampleRate, cur.Channels) {
+			client.resampler = newResampler(cur.SampleRate, dst.SampleRate, cur.Channels)
+		}
+		result = client.resampler.process(result)
 		cur.SampleRate = dst.SampleRate
 	}
 
@@ -539,29 +553,6 @@ func (h *Hub) applyFormatConversion(data []byte, src, dst capture.Format) []byte
 		cur.BitsPerSample = dst.BitsPerSample
 	}
 
-	return result
-}
-
-// convertSampleRate 通过最近邻重采样转换采样率，支持任意升/降采样比例。
-// data 中的帧按 bytesPerFrame 对齐。
-func convertSampleRate(data []byte, srcRate, dstRate int, bytesPerFrame int) []byte {
-	if srcRate == dstRate || srcRate <= 0 || dstRate <= 0 || bytesPerFrame <= 0 {
-		return data
-	}
-	srcFrames := len(data) / bytesPerFrame
-	dstFrames := int(int64(srcFrames) * int64(dstRate) / int64(srcRate))
-	if dstFrames == 0 {
-		return nil
-	}
-	result := make([]byte, dstFrames*bytesPerFrame)
-	for i := 0; i < dstFrames; i++ {
-		srcIndex := int(int64(i) * int64(srcRate) / int64(dstRate))
-		if srcIndex >= srcFrames {
-			srcIndex = srcFrames - 1
-		}
-		copy(result[i*bytesPerFrame:], data[srcIndex*bytesPerFrame:])
-		_ = result[i*bytesPerFrame+bytesPerFrame-1] // bounds check
-	}
 	return result
 }
 
@@ -632,8 +623,18 @@ func (h *Hub) IsStreamingAudio() bool {
 	return last != 0 && time.Since(time.Unix(0, last)) < 5*time.Second
 }
 
-// Flush 强制刷新剩余的累积数据
+// Flush 请求处理线程刷新剩余的累积数据（异步：仅投递信号，由 processLoop 执行）。
+// 捕获线程（main.go 静音切换处）不得直接执行格式转换：convertForClient 会改写客户端
+// 专属的有状态 resampler，若与 processLoop 并发调用会造成重采样状态错乱、输出爆音。
 func (h *Hub) Flush() {
+	select {
+	case h.flushCh <- struct{}{}:
+	default: // 已有待处理的刷新信号，合并
+	}
+}
+
+// flushAccum 由处理线程执行：取出并广播累积缓冲的尾部残包（仅 processLoop 调用）。
+func (h *Hub) flushAccum() {
 	h.accMu.Lock()
 	data := h.accumBuf
 	origin := h.accumOriginNano

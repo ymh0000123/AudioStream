@@ -111,14 +111,123 @@
 <script>
 const $ = id => document.getElementById(id);
 let ws, audioCtx, gainNode, analyser, audioFormat, nextPlayTime = 0, connected = false;
+// 主回放路径：AudioWorklet + 环形缓冲（见 WORKLET_SRC）。单一连续音频流，
+// 漂移与采样率转换都用连续的小数读指针消化，从根上消除「一包一个 source node」
+// 模型在每 10ms 包边界上的独立重采样杂音（细微电流声）。
+let workletNode = null, useWorklet = false, workletModuleReady = null, workletBufferedMs = 0;
+// 以下为无 AudioWorklet 时的回退路径参数（老式 BufferSource 逐包调度）。
 const scheduledSources = new Set(), targetBufferSeconds = .12, maxBufferSeconds = 2.0;
-// 漂移消化：捕获声卡与回放声卡物理时钟不一致 → 缓冲深度单向慢漂。
-// 不攒到硬阈值再一刀清队列（可听断音），而是每个包按当前偏离量悄悄推进/回拨 nextPlayTime，
-// 把漂移摊成单包内不可察觉的亚毫秒级调整。死区避免在目标附近做无谓抖动。
-const driftCorrectMaxSeconds = .002;   // 单包最多修正 2ms，超出按此限幅
 const driftCorrectDeadbandSeconds = .02; // 缓冲深度偏离 target 20ms 内不修正
+const driftCorrectMaxRate = .01;         // 播放速率最多偏离 ±1%（音高变化不可闻）
+const driftCorrectGain = .05;            // 缓冲偏差(秒)→速率偏移的比例增益
 let receivedBytes = 0, connectedAt = 0, currentState = { playing:false, position:0, duration:0 }, seeking = false;
 const bars = Array.from({length:28}, () => { const b=document.createElement('i'); b.className='meter-bar'; $('meters').append(b); return b; });
+
+// AudioWorklet 处理器：环形缓冲 + 小数读指针连续重采样。
+// 所有 PCM 以 Float32(每声道一路)经 postMessage 写入环形缓冲；process() 用
+// readPos(小数) 线性插值读出，speed = baseRatio × 漂移修正。整条流连续，无包边界。
+const WORKLET_SRC = `
+class RingPlayer extends AudioWorkletProcessor {
+  constructor(opts) {
+    super();
+    const o = opts.processorOptions || {};
+    this.channels = o.channels || 2;
+    this.baseRatio = (o.inputRate || sampleRate) / sampleRate; // 输入采样率 / 上下文采样率
+    this.targetSamples = (o.targetMs || 120) / 1000 * (o.inputRate || sampleRate); // 目标缓冲(输入样本)
+    this.maxSamples = (o.maxMs || 2000) / 1000 * (o.inputRate || sampleRate);
+    this.deadband = (o.deadbandMs || 20) / 1000 * (o.inputRate || sampleRate);
+    this.maxRate = o.maxRate || 0.02;   // 读速最多偏离 ±2%
+    this.gain = o.gain || 0.05;
+    this.ringLen = Math.ceil(((o.maxMs || 2000) + 1000) / 1000 * (o.inputRate || sampleRate));
+    this.ring = Array.from({length: this.channels}, () => new Float32Array(this.ringLen));
+    this.writePos = 0;         // 整数写指针
+    this.readPos = 0;          // 小数读指针
+    this.available = 0;        // 环内未读样本数(浮点，随读速消耗)
+    this.priming = true;       // 欠载后重新蓄水到 target 才出声
+    // 淡入淡出：欠载瞬间从当前输出淡出到静音、蓄水恢复后从 0 淡入回全幅，
+    // 消除「静音→有声」硬切换产生的阶跃爆音（click/pop）。
+    this.fadeOutFrames = Math.max(1, Math.round((o.fadeOutMs || 3) / 1000 * (o.inputRate || sampleRate)));
+    this.fadeInFrames = Math.max(1, Math.round((o.fadeInMs || 8) / 1000 * (o.inputRate || sampleRate)));
+    this.fadeState = 0;        // 0=正常 1=淡出中 2=淡入中 3=静音保持
+    this.fadePos = 0;
+    this.lastOut = new Float32Array(this.channels); // 每声道最后输出值（淡出起点）
+    this.statTick = 0;         // 节流缓冲深度上报
+    this.inputRate = o.inputRate || sampleRate;
+    this.port.onmessage = e => {
+      const chans = e.data; // Float32Array[] 每声道一路，长度 = frames
+      const frames = chans[0].length;
+      for (let f = 0; f < frames; f++) {
+        const w = (this.writePos + f) % this.ringLen;
+        for (let c = 0; c < this.channels; c++) this.ring[c][w] = chans[c][f];
+      }
+      this.writePos = (this.writePos + frames) % this.ringLen;
+      this.available += frames;
+      if (this.available > this.maxSamples) { // 溢出：丢最旧(极少发生，drift 会先拉住)
+        const drop = this.available - this.maxSamples;
+        this.readPos = (this.readPos + drop) % this.ringLen;
+        this.available -= drop;
+      }
+    };
+  }
+  process(_in, outputs) {
+    const out = outputs[0];
+    const frames = out[0].length;
+    if (this.priming) {
+      if (this.available < this.targetSamples) { for (const ch of out) ch.fill(0); return true; }
+      this.priming = false;
+      this.fadeState = 2; // 蓄水完成：从 0 淡入，避免恢复瞬间阶跃
+      this.fadePos = 0;
+    }
+    // 漂移修正：缓冲偏离 target 超过死区时，微调读速把它拉回。
+    let speed = this.baseRatio;
+    const drift = this.available - this.targetSamples;
+    if (Math.abs(drift) > this.deadband) {
+      const corr = Math.max(-this.maxRate, Math.min(this.maxRate, (drift / this.targetSamples) * this.gain));
+      speed *= (1 + corr);
+    }
+    for (let f = 0; f < frames; f++) {
+      if (this.available < speed + 2) { // 欠载：淡出到静音并重新蓄水
+        if (this.fadeState === 0) { this.fadeState = 1; this.fadePos = 0; }
+        if (this.fadeState === 1) {
+          const g = 1 - this.fadePos / this.fadeOutFrames;
+          for (let c = 0; c < this.channels; c++) out[c][f] = this.lastOut[c] * g;
+          if (++this.fadePos >= this.fadeOutFrames) this.fadeState = 3;
+        } else {
+          for (let c = 0; c < this.channels; c++) out[c][f] = 0;
+        }
+        this.priming = true;
+        continue;
+      }
+      const i0 = Math.floor(this.readPos) % this.ringLen;
+      const i1 = (i0 + 1) % this.ringLen;
+      const frac = this.readPos - Math.floor(this.readPos);
+      if (this.fadeState === 2) {
+        const g = (this.fadePos + 1) / (this.fadeInFrames + 1);
+        for (let c = 0; c < this.channels; c++) {
+          const buf = this.ring[c];
+          out[c][f] = (buf[i0] * (1 - frac) + buf[i1] * frac) * g;
+          this.lastOut[c] = out[c][f];
+        }
+        if (++this.fadePos >= this.fadeInFrames) this.fadeState = 0;
+      } else {
+        for (let c = 0; c < this.channels; c++) {
+          const buf = this.ring[c];
+          out[c][f] = buf[i0] * (1 - frac) + buf[i1] * frac; // 线性插值
+          this.lastOut[c] = out[c][f];
+        }
+      }
+      this.readPos += speed;
+      if (this.readPos >= this.ringLen) this.readPos -= this.ringLen;
+      this.available -= speed;
+    }
+    if ((this.statTick = (this.statTick + 1) & 31) === 0) {
+      this.port.postMessage({buffered: this.available / this.inputRate * 1000});
+    }
+    return true;
+  }
+}
+registerProcessor('ring-player', RingPlayer);
+`;
 
 function setConnection(state, text) { $('connection').className='connection ' + state; $('connectionText').textContent=text; }
 function setMessage(text, error=false) { $('message').textContent=text; $('message').className='message' + (error ? ' error' : ''); }
@@ -128,15 +237,49 @@ function setControls(enabled) { ['previous','playPause','next'].forEach(id => $(
 function formatTime(ms) { if (!Number.isFinite(ms) || ms < 0) return '--:--'; const s=Math.floor(ms/1000); return Math.floor(s/60)+':'+String(s%60).padStart(2,'0'); }
 function updateProgress() { if (!seeking && currentState.duration > 0) { if (currentState.playing) currentState.position=Math.min(currentState.position+500,currentState.duration); $('seek').value=Math.round(currentState.position/currentState.duration*1000); $('elapsed').textContent=formatTime(currentState.position); } }
 
-function initAudio() {
+async function initAudio() {
   if (audioCtx) return true;
-  try { const AudioContextClass=window.AudioContext || window.webkitAudioContext; try { audioCtx=new AudioContextClass({latencyHint:'interactive'}); } catch (_) { audioCtx=new AudioContextClass(); } gainNode=audioCtx.createGain(); gainNode.gain.value=$('volume').value/100; gainNode.connect(audioCtx.destination); analyser=audioCtx.createAnalyser(); analyser.fftSize=256; analyser.connect(gainNode); return true; }
-  catch (error) { setMessage('此浏览器不支持 Web Audio: '+error.message, true); return false; }
+  try {
+    const AudioContextClass=window.AudioContext || window.webkitAudioContext;
+    try { audioCtx=new AudioContextClass({latencyHint:'interactive'}); } catch (_) { audioCtx=new AudioContextClass(); }
+    gainNode=audioCtx.createGain(); gainNode.gain.value=$('volume').value/100; gainNode.connect(audioCtx.destination);
+    analyser=audioCtx.createAnalyser(); analyser.fftSize=256; analyser.connect(gainNode);
+    useWorklet = await ensureWorkletModule();
+    return true;
+  } catch (error) { setMessage('此浏览器不支持 Web Audio: '+error.message, true); return false; }
 }
+// 一次性把 worklet 模块加载进当前 AudioContext（Blob URL 保持单文件 embed）。
+async function ensureWorkletModule() {
+  if (!audioCtx.audioWorklet) return false;
+  if (!workletModuleReady) {
+    const url = URL.createObjectURL(new Blob([WORKLET_SRC], {type:'application/javascript'}));
+    workletModuleReady = audioCtx.audioWorklet.addModule(url).finally(() => URL.revokeObjectURL(url));
+  }
+  try { await workletModuleReady; return true; } catch (_) { workletModuleReady = null; return false; }
+}
+// 按当前 audioFormat 创建 worklet 节点；格式/码率变化时重建（inputRate 只能在构造时定）。
+function setupWorkletNode() {
+  if (!useWorklet || !audioFormat) return;
+  teardownWorkletNode();
+  try {
+    workletNode = new AudioWorkletNode(audioCtx, 'ring-player', {
+      numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [audioFormat.channels],
+      processorOptions: {
+        channels: audioFormat.channels, inputRate: audioFormat.sample_rate,
+        targetMs: targetBufferSeconds*1000, maxMs: maxBufferSeconds*1000,
+        deadbandMs: driftCorrectDeadbandSeconds*1000, maxRate: driftCorrectMaxRate*2, gain: driftCorrectGain,
+        fadeInMs: 8, fadeOutMs: 3,
+      },
+    });
+    workletNode.port.onmessage = e => { if (e.data && typeof e.data.buffered === 'number') workletBufferedMs = e.data.buffered; };
+    workletNode.connect(analyser);
+  } catch (_) { useWorklet = false; workletNode = null; }
+}
+function teardownWorkletNode() { if (workletNode) { try { workletNode.disconnect(); } catch (_) {} workletNode = null; } }
 function clearPlaybackQueue() { scheduledSources.forEach(source=>{ try { source.stop(); } catch (_) {} }); scheduledSources.clear(); nextPlayTime=0; }
 async function connect() {
   if (connected) return disconnect();
-  if (!initAudio()) return;
+  if (!(await initAudio())) return;
   try { await audioCtx.resume(); } catch (_) {}
   setConnection('connecting','正在连接'); setMessage('正在连接音频服务...'); $('connectButton').disabled=true;
   ws = new WebSocket(wsURL()); ws.binaryType='arraybuffer';
@@ -146,9 +289,9 @@ async function connect() {
   ws.onclose = () => { if (connected) setMessage('连接已断开', true); resetConnection(); };
 }
 function disconnect() { if (ws) { const socket=ws; ws=undefined; socket.close(); } resetConnection(); setMessage('已断开连接'); }
-function resetConnection() { connected=false; clearPlaybackQueue(); setConnection('', '未连接'); $('connectButton').disabled=false; $('connectButton').textContent='连接播放'; setControls(false); $('seek').disabled=true; }
+function resetConnection() { connected=false; teardownWorkletNode(); clearPlaybackQueue(); setConnection('', '未连接'); $('connectButton').disabled=false; $('connectButton').textContent='连接播放'; setControls(false); $('seek').disabled=true; }
 function handleMessage(msg) {
-  if (msg.type === 'format' || msg.type === 'bitrate_changed') { if (msg.type==='bitrate_changed') clearPlaybackQueue(); audioFormat={sample_rate:msg.sample_rate,channels:msg.channels,bits_per_sample:msg.bits_per_sample}; $('format').textContent=`${msg.sample_rate / 1000} kHz · ${msg.channels} 声道 · ${msg.bits_per_sample} bit`; if (msg.type==='bitrate_changed') setMessage(`码率已切换至 ${msg.bitrate} kbps`); return; }
+  if (msg.type === 'format' || msg.type === 'bitrate_changed') { audioFormat={sample_rate:msg.sample_rate,channels:msg.channels,bits_per_sample:msg.bits_per_sample}; $('format').textContent=`${msg.sample_rate / 1000} kHz · ${msg.channels} 声道 · ${msg.bits_per_sample} bit`; if (useWorklet) setupWorkletNode(); else if (msg.type==='bitrate_changed') clearPlaybackQueue(); if (msg.type==='bitrate_changed') setMessage(`码率已切换至 ${msg.bitrate} kbps`); return; }
   if (msg.type !== 'state') return;
   currentState={playing:!!msg.playing, position:msg.position||0, duration:msg.duration||0};
   $('trackTitle').textContent=msg.title || (msg.playing ? '正在播放系统音频' : '等待音频输入');
@@ -161,24 +304,36 @@ function handleMessage(msg) {
 }
 function receivePCM(data) {
   if (!audioCtx || !audioFormat) return;
-  const bytesPerSample=audioFormat.bits_per_sample/8, frames=data.byteLength/(bytesPerSample*audioFormat.channels);
+  const bytesPerSample=audioFormat.bits_per_sample/8, ch=audioFormat.channels, frames=data.byteLength/(bytesPerSample*ch);
   if (!Number.isInteger(frames) || frames<1) return;
-  const buffer=audioCtx.createBuffer(audioFormat.channels,frames,audioFormat.sample_rate);
-  const view=new DataView(data); for(let channel=0; channel<audioFormat.channels; channel++){ const channelData=buffer.getChannelData(channel); for(let frame=0;frame<frames;frame++){ const offset=(frame*audioFormat.channels+channel)*bytesPerSample; channelData[frame]=bytesPerSample===1 ? (view.getUint8(offset)-128)/128 : view.getInt16(offset,true)/32768; } }
+  const view=new DataView(data);
+  receivedBytes+=data.byteLength;
+  // 主路径：解交织成每声道 Float32，转移给 worklet 的环形缓冲（连续播放，无包边界杂音）。
+  if (useWorklet && workletNode) {
+    const chans=Array.from({length:ch}, () => new Float32Array(frames));
+    for (let frame=0; frame<frames; frame++) for (let c=0; c<ch; c++) { const offset=(frame*ch+c)*bytesPerSample; chans[c][frame]=bytesPerSample===1 ? (view.getUint8(offset)-128)/128 : view.getInt16(offset,true)/32768; }
+    workletNode.port.postMessage(chans, chans.map(a=>a.buffer));
+    updateStats();
+    return;
+  }
+  // 回退路径：无 AudioWorklet 时逐包调度 BufferSource（仍带 playbackRate 漂移修正）。
+  const buffer=audioCtx.createBuffer(ch,frames,audioFormat.sample_rate);
+  for(let channel=0; channel<ch; channel++){ const channelData=buffer.getChannelData(channel); for(let frame=0;frame<frames;frame++){ const offset=(frame*ch+channel)*bytesPerSample; channelData[frame]=bytesPerSample===1 ? (view.getUint8(offset)-128)/128 : view.getInt16(offset,true)/32768; } }
   const source=audioCtx.createBufferSource(); source.buffer=buffer; source.connect(analyser); const now=audioCtx.currentTime;
+  let rate = 1;
   if (nextPlayTime-now>maxBufferSeconds) { clearPlaybackQueue(); nextPlayTime=now+targetBufferSeconds; }
   else if (nextPlayTime<now) { nextPlayTime=now+targetBufferSeconds; }
-  else { // 温和消化漂移：把缓冲深度向 target 拉，避免单向慢漂触到硬阈值
+  else {
     const drift = (nextPlayTime-now) - targetBufferSeconds;
     if (Math.abs(drift) > driftCorrectDeadbandSeconds) {
-      const corr = Math.sign(drift) * Math.min(Math.abs(drift), driftCorrectMaxSeconds);
-      nextPlayTime -= corr;
+      rate = 1 + Math.max(-driftCorrectMaxRate, Math.min(driftCorrectMaxRate, drift * driftCorrectGain));
+      source.playbackRate.value = rate;
     }
   }
-  source.onended=()=>scheduledSources.delete(source); scheduledSources.add(source); source.start(nextPlayTime); nextPlayTime+=buffer.duration;
-  receivedBytes+=data.byteLength; updateStats();
+  source.onended=()=>scheduledSources.delete(source); scheduledSources.add(source); source.start(nextPlayTime); nextPlayTime+=buffer.duration/rate;
+  updateStats();
 }
-function updateStats() { const elapsed=Math.max((Date.now()-connectedAt)/1000,.1), buffered=Math.max(0,nextPlayTime-audioCtx.currentTime); $('received').textContent=receivedBytes>1048576 ? (receivedBytes/1048576).toFixed(2)+' MB' : (receivedBytes/1024).toFixed(1)+' KB'; $('rate').textContent=(receivedBytes/elapsed/1024).toFixed(0)+' KB/s'; $('buffer').textContent=Math.round(buffered*1000)+' ms'; }
+function updateStats() { const elapsed=Math.max((Date.now()-connectedAt)/1000,.1), buffered=(useWorklet && workletNode) ? workletBufferedMs/1000 : Math.max(0,nextPlayTime-audioCtx.currentTime); $('received').textContent=receivedBytes>1048576 ? (receivedBytes/1048576).toFixed(2)+' MB' : (receivedBytes/1024).toFixed(1)+' KB'; $('rate').textContent=(receivedBytes/elapsed/1024).toFixed(0)+' KB/s'; $('buffer').textContent=Math.round(buffered*1000)+' ms'; }
 function drawMeters() { requestAnimationFrame(drawMeters); if (!analyser || !connected) return bars.forEach(b=>b.style.height='3px'); const samples=new Uint8Array(analyser.frequencyBinCount); analyser.getByteFrequencyData(samples); const width=$('waveform').width=$('waveform').clientWidth*devicePixelRatio, height=$('waveform').height=$('waveform').clientHeight*devicePixelRatio, ctx=$('waveform').getContext('2d'); ctx.clearRect(0,0,width,height); ctx.fillStyle='#42d3a2'; const step=width/48; for(let i=0;i<48;i++){ const value=samples[Math.floor(i*samples.length/48)]/255, h=Math.max(4,value*height*.9); ctx.fillRect(i*step,(height-h)/2,Math.max(2,step-2),h); } bars.forEach((bar,i)=>{ const value=samples[Math.floor(i*samples.length/bars.length)]/255; bar.style.height=(3+value*47)+'px'; bar.style.background=value>.7?'#f7b955':'#42d3a2'; }); }
 
 $('connectButton').addEventListener('click',connect);

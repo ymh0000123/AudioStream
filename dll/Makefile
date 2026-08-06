@@ -8,7 +8,7 @@
 WINSDK_CPPWINRT = "C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\cppwinrt"
 
 CXX      = cl
-CXXFLAGS = /std:c++20 /O2 /EHsc /MT /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DSMTC_EXPORTS /I$(WINSDK_CPPWINRT)
+CXXFLAGS = /std:c++20 /O2 /EHsc /MT /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DSMTC_EXPORTS /I$(WINSDK_CPPWINRT)
 LIBS     = windowsapp.lib ole32.lib
 TARGET   = smtc.dll
 

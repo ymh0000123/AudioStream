@@ -38,8 +38,19 @@ type smtcState struct {
 	DurationMs int64  `json:"duration"`
 }
 
+// SmtcEnabled 控制是否启用 SMTC（SystemMediaTransportControls）状态查询。
+// 默认关闭：SMTC 由 explorer.exe 承载，任何 SMTC 交互（创建 session manager、
+// 枚举会话、异步拉取元数据）都可能冻结资源管理器（尤其系统 SMTC 组件已异常时），
+// 与查询频率无关。启用方式：运行服务器时加 -smtc 标志。
+// 关闭时 querySMTCState 直接返回 nil，播放状态走音频能量检测回退（WASAPI，
+// 不涉及 shell）；媒体控制命令走 SendInput 虚拟键，与 SMTC 无关，不受影响。
+var SmtcEnabled bool
+
 // querySMTCState 通过 C++/WinRT DLL 查询 SMTC 播放状态。
 func querySMTCState() *smtcState {
+	if !SmtcEnabled {
+		return nil
+	}
 	return querySmtcViaDLL()
 }
 
@@ -122,18 +133,24 @@ func (h *Hub) BroadcastState(state *MediaState) {
 }
 
 // StartMediaStatePoller starts periodic media state polling.
-// 使用 C++/WinRT DLL 后单次查询开销极低（~几 ms），间隔 500ms。
+// 使用 C++/WinRT DLL 后单次查询开销极低（~几 ms），间隔 1000ms。
+// 无 Web 客户端时不查询（SMTC/WASAPI 都是系统级操作，轮询空转会让
+// explorer.exe 等系统组件持续承压，甚至卡死）；客户端连接时会立即
+// 主动查询一次，因此首个客户端看到的仍是实时状态。
 // ctx 用于控制轮询goroutine的退出。
 func (h *Hub) StartMediaStatePoller(ctx context.Context) {
 	go func() {
 		time.Sleep(2 * time.Second)
-		ticker := time.NewTicker(500 * time.Millisecond)
+		ticker := time.NewTicker(1000 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if h.ClientCount() == 0 {
+					continue // 无客户端：不打扰系统 SMTC/WASAPI
+				}
 				h.BroadcastState(h.queryCombinedState())
 			}
 		}

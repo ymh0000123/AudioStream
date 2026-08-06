@@ -36,10 +36,13 @@ var (
 	bufSize  = flag.Int("buf", 65536, "音频缓冲区大小 (默认 65536)")
 	showLog  = flag.String("log", "", "显示详细调试日志 (可选: all,wasapi,ffmpeg,webplayer,media,capture,latency,逗号组合)")
 	logNorm  = flag.Bool("log-normal", false, "启用 -log 时一并输出软件正常日志 (默认 debug 模式只输出调试日志)")
+	smtcOn   = flag.Bool("smtc", false, "启用 SMTC 媒体状态查询 (默认关闭：SMTC 由 explorer.exe 承载，会冻结资源管理器)")
 )
 
 func main() {
 	flag.Parse()
+
+	webplayer.SmtcEnabled = *smtcOn // SMTC 默认关闭，-smtc 显式开启
 
 	// 两路日志统一由 logx 配置：一旦启用 -log 即进入 debug 模式，
 	// 软件正常日志默认静音、只留 [DEBUG] 行，除非额外携带 -log-normal。

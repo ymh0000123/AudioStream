@@ -93,6 +93,7 @@ Functions in `wasapi.go` **must** call `runtime.LockOSThread()` before `ole.CoIn
 | `-buf` | `65536` | Audio buffer size (bytes) |
 | `-log` | `""` | Debug log categories: `all` or a comma list of `wasapi,ffmpeg,webplayer,media,capture,latency` |
 | `-log-normal` | `false` | Keep normal logs visible while `-log` is on |
+| `-smtc` | `false` | Enable SMTC media-state queries. **Off by default**: SMTC is hosted by `explorer.exe`; any SMTC interaction (session-manager creation, session enumeration, async metadata) can freeze Explorer on affected systems, regardless of frequency. When off, `querySMTCState` returns nil and playback state falls back to WASAPI audio-energy detection; media-control commands (SendInput virtual keys) are unaffected. SMTC tests skip unless `AUDIOSTREAM_SMTC=1` is set |
 
 ## Logging (two streams)
 

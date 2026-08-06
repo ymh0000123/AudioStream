@@ -14,6 +14,21 @@ func skipInHeadlessCI(t *testing.T) {
 	if os.Getenv("CI") != "" || testing.Short() {
 		t.Skip("跳过：依赖真实 Windows SMTC 媒体会话，CI/headless 环境不可用")
 	}
+	if !SmtcEnabled {
+		t.Skip("SMTC 默认关闭（会冻结 explorer.exe）：设置 AUDIOSTREAM_SMTC=1 后运行 go test 以启用")
+	}
+}
+
+// TestMain 在测试包运行前按环境变量开启 SMTC，结束后关闭 SMTC worker：
+// 让固定线程上的 worker 干净退出（SmtcClose + Release + CoUninitialize），
+// 避免测试进程在 PASS 之后悬挂（WinRT 线程在进程退出时可能阻塞 ExitProcess）。
+func TestMain(m *testing.M) {
+	if os.Getenv("AUDIOSTREAM_SMTC") == "1" {
+		SmtcEnabled = true
+	}
+	code := m.Run()
+	CloseSmtcDLL()
+	os.Exit(code)
 }
 
 // TestSMTCQuerySmoke 冒烟测试 SMTC 查询：不崩溃、返回结构化结果。

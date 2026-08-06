@@ -51,6 +51,8 @@ go build -ldflags="-s -w" -o server.exe ./cmd/server
 
 > `smtc.dll` 用于 SMTC 媒体状态查询。如果未安装 Visual Studio Build Tools，构建脚本会跳过 DLL 编译，SMTC 功能降级为不可用，不影响音频传输。
 
+> **SMTC 默认关闭**（`-smtc` 显式开启）：SMTC 由 `explorer.exe` 承载，任何 SMTC 交互（创建会话管理器、枚举会话、异步拉取元数据）都可能在部分系统上冻结资源管理器，与查询频率无关。关闭时播放状态回退为 WASAPI 音频能量检测，媒体控制按键（SendInput 虚拟键）不受影响。运行 `server.exe -smtc` 可开启。
+
 ### 运行
 
 ```powershell

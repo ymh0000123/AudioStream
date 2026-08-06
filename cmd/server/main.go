@@ -39,6 +39,10 @@ var (
 	smtcOn   = flag.Bool("smtc", false, "启用 SMTC 媒体状态查询 (默认关闭：SMTC 由 explorer.exe 承载，会冻结资源管理器)")
 )
 
+// silenceDiscardAfter 是静音门控的单向滞回：连续这么多静音块（约 200ms）才真正开始丢弃。
+// 声音恢复时立即恢复发送，避免弱音段落被切断导致浏览器缓冲耗尽、听感「跳过」。
+const silenceDiscardAfter = 20
+
 func main() {
 	flag.Parse()
 
@@ -227,6 +231,7 @@ func main() {
 		buf := make([]byte, *bufSize)
 		readCount := 0
 		silentCount := 0
+		silentRuns := 0 // 连续静音块计数（滞回）
 		wasSilent := true
 		flushOnSilence := func() {
 			if wasSilent {
@@ -251,22 +256,35 @@ func main() {
 			}
 			if n == 0 {
 				silentCount++
-				flushOnSilence()
+				silentRuns++
+				if silentRuns >= silenceDiscardAfter {
+					flushOnSilence()
+				}
 				logx.Debugf("capture", "Read 返回 0 字节 (静音)")
 				continue
 			}
 
 			logx.Debugf("capture", "Read: %d 字节", n)
 
-			// 静音检测：幅度低于阈值时跳过发送
+			// 静音检测：带单向滞回。连续 silenceDiscardAfter 个静音块（约 200ms）
+			// 才开始丢弃；之前弱音/短静音段落照常发送，浏览器缓冲不耗尽、不跳过。
 			if silence.IsSilent(buf[:n], audioFormat.BitsPerSample) {
 				silentCount++
-				flushOnSilence()
-				logx.Debugf("capture", "静音跳过: %d 字节", n)
+				silentRuns++
+				if silentRuns >= silenceDiscardAfter {
+					flushOnSilence()
+				} else {
+					// 滞回窗口内：照常交给处理线程，避免切断即将恢复的音频
+					if webHub != nil {
+						webHub.Submit(buf[:n])
+					}
+					sentBytes += int64(n)
+					packets++
+				}
 				continue
 			}
+			silentRuns = 0
 			wasSilent = false
-
 			// 交给处理线程做转换与广播（Submit 内部拷贝到池化 buffer，非阻塞）。
 			// 捕获线程只保留 Read + 静音检测 + 入队，避免转换 CPU/GC 拖慢 WASAPI 读取。
 			if webHub != nil {

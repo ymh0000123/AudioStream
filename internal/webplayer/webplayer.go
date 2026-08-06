@@ -27,7 +27,7 @@ var pageContent embed.FS
 
 const (
 	audioPacketMilliseconds = 10
-	clientAudioQueueSize    = 32
+	clientAudioQueueSize    = 64 // 客户端发送队列：640ms 抖动吸收（网络抖动时丢最旧保实时，抖动越大越不易「跳过」）
 	clientControlQueueSize  = 8
 	clientWriteTimeout      = 2 * time.Second
 	ingestQueueSize         = 256 // 捕获→处理线程的队列深度，满时丢最旧保实时
@@ -161,6 +161,7 @@ func (h *Hub) Submit(src []byte) {
 	select {
 	case old := <-h.ingest:
 		h.lat.ingestDropped.Add(1)
+		logx.Debugf("webplayer", "WebPlayer: 处理队列满，丢弃最旧捕获包")
 		h.putBuf(old.buf)
 	default:
 	}
@@ -237,6 +238,10 @@ func (h *Hub) broadcast(data []byte, submitAt int64) {
 
 	// 静音检测：跳过静音数据的转换和广播
 	if silence.IsSilent(data, h.format.BitsPerSample) {
+		h.accMu.Lock()
+		pending := len(h.accumBuf)
+		h.accMu.Unlock()
+		logx.Debugf("webplayer", "WebPlayer: 静音跳过 %d 字节，当前累积 %d 字节", len(data), pending)
 		return
 	}
 
@@ -353,6 +358,7 @@ func (h *Hub) enqueueAudio(client *clientConnection, frame audioFrame) {
 	select {
 	case <-client.audio:
 		h.lat.clientDropped.Add(1)
+		logx.Debugf("webplayer", "WebPlayer: 客户端 %p 队列满，丢弃最旧音频包", client.conn)
 	default:
 	}
 	select {

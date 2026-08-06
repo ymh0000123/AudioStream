@@ -5,8 +5,11 @@ import (
 )
 
 const (
-	thresholdInt16   = 100
-	thresholdFloat32 = 0.001
+	// 只过滤真正的数字静音（约 -60dB）。
+	// 旧值 800(-32dB) 会把钢琴弱音、人声间隙、淡入淡出、歌曲间停顿等可闻弱段落
+	// 整块丢弃，浏览器端缓冲耗尽后欠载重蓄水，听感就是「音乐莫名其妙的跳过」。
+	thresholdInt16   = 32    // ≈ -60dB：仅当整块所有样本都低于此值才视为静音
+	thresholdFloat32 = 0.001 // 对应 16-bit 32 的浮点等效值
 )
 
 func IsSilent(data []byte, bitsPerSample int) bool {

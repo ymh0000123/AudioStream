@@ -134,3 +134,33 @@ func TestBroadcastCarriesOriginToClientQueue(t *testing.T) {
 		t.Fatalf("累积缓冲清空后时间戳未复位: ready=%d origin=%d", hub.accumReadyNano, hub.accumOriginNano)
 	}
 }
+
+func TestBroadcastKeepsSilentPacketWithoutMarkingAudioActive(t *testing.T) {
+	format := capture.Format{SampleRate: 48000, Channels: 2, BitsPerSample: 16}
+	hub := &Hub{
+		clients:       make(map[*websocket.Conn]*clientConnection),
+		clientFormats: make(map[*websocket.Conn]capture.Format),
+		format:        format,
+		webFormat:     format,
+	}
+	client := &clientConnection{
+		audio: make(chan audioFrame, 1),
+		done:  make(chan struct{}),
+	}
+	var conn *websocket.Conn
+	hub.clients[conn] = client
+
+	hub.broadcast(make([]byte, audioPacketSize(format)), time.Now().UnixNano())
+
+	select {
+	case frame := <-client.audio:
+		if len(frame.data) != audioPacketSize(format) {
+			t.Fatalf("静音包长度 = %d, want %d", len(frame.data), audioPacketSize(format))
+		}
+	default:
+		t.Fatal("通过上游滞回窗口的静音包不应被 WebPlayer 二次丢弃")
+	}
+	if got := hub.lastNonSilentUnixNano.Load(); got != 0 {
+		t.Fatalf("静音包不应刷新音频活动时间，got %d", got)
+	}
+}

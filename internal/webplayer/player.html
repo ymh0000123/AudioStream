@@ -156,6 +156,21 @@ class RingPlayer extends AudioWorkletProcessor {
     this.statTick = 0;         // 节流缓冲深度上报
     this.inputRate = o.inputRate || sampleRate;
     this.port.onmessage = e => {
+      // 服务端静音门控丢弃的静音：向环内注入等量零样本补齐时间线，
+      // 缓冲水位不塌陷，静音结束后音频无缝衔接（不触发欠载重蓄水）。
+      if (e.data && typeof e.data.insertSilence === 'number') {
+        let frames = Math.floor(e.data.insertSilence);
+        const room = Math.floor(Math.max(0, this.maxSamples - this.available));
+        if (frames > room) frames = room;
+        if (frames <= 0) return;
+        for (let f = 0; f < frames; f++) {
+          const w = (this.writePos + f) % this.ringLen;
+          for (let c = 0; c < this.channels; c++) this.ring[c][w] = 0;
+        }
+        this.writePos = (this.writePos + frames) % this.ringLen;
+        this.available += frames;
+        return;
+      }
       const chans = e.data; // Float32Array[] 每声道一路，长度 = frames
       const frames = chans[0].length;
       for (let f = 0; f < frames; f++) {
@@ -296,6 +311,7 @@ async function connect() {
 function disconnect() { if (ws) { const socket=ws; ws=undefined; socket.close(); } resetConnection(); setMessage('已断开连接'); }
 function resetConnection() { connected=false; teardownWorkletNode(); clearPlaybackQueue(); setConnection('', '未连接'); $('connectButton').disabled=false; $('connectButton').textContent='连接播放'; setControls(false); $('seek').disabled=true; }
 function handleMessage(msg) {
+  if (msg.type === 'silence_skipped') { feedSilence(msg.ms||0); return; }
   if (msg.type === 'format' || msg.type === 'bitrate_changed') { audioFormat={sample_rate:msg.sample_rate,channels:msg.channels,bits_per_sample:msg.bits_per_sample}; $('format').textContent=`${msg.sample_rate / 1000} kHz · ${msg.channels} 声道 · ${msg.bits_per_sample} bit`; if (useWorklet) setupWorkletNode(); else if (msg.type==='bitrate_changed') clearPlaybackQueue(); if (msg.type==='bitrate_changed') setMessage(`码率已切换至 ${msg.bitrate} kbps`); return; }
   if (msg.type !== 'state') return;
   currentState={playing:!!msg.playing, position:msg.position||0, duration:msg.duration||0};
@@ -306,6 +322,20 @@ function handleMessage(msg) {
   $('playPause').title=msg.playing ? '暂停' : '播放';
   $('seek').disabled=!connected || !currentState.duration;
   $('duration').textContent=formatTime(currentState.duration); $('elapsed').textContent=formatTime(currentState.position); if (currentState.duration) $('seek').value=Math.round(currentState.position/currentState.duration*1000);
+}
+// feedSilence 把服务端按静音门控丢弃的静音(ms)补进播放时间线：
+// worklet 路径向环形缓冲注入零样本；回退路径调度一段静音 BufferSource，
+// 两者都让缓冲水位不塌陷、nextPlayTime 不落后，静音结束无缝衔接。
+function feedSilence(ms) {
+  if (!audioCtx || !audioFormat || !(ms>0)) return;
+  if (useWorklet && workletNode) { workletNode.port.postMessage({insertSilence: Math.round(ms*audioFormat.sample_rate/1000)}); return; }
+  const frames=Math.round(ms*audioFormat.sample_rate/1000);
+  if (frames<1) return;
+  const buffer=audioCtx.createBuffer(audioFormat.channels,frames,audioFormat.sample_rate);
+  const source=audioCtx.createBufferSource(); source.buffer=buffer; source.connect(analyser);
+  const now=audioCtx.currentTime;
+  if (nextPlayTime<now) nextPlayTime=now+0.03; // 与 worklet reprime 同节奏的短蓄水，避免大空洞
+  source.onended=()=>scheduledSources.delete(source); scheduledSources.add(source); source.start(nextPlayTime); nextPlayTime+=buffer.duration;
 }
 function receivePCM(data) {
   if (!audioCtx || !audioFormat) return;

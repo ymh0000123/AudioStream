@@ -236,16 +236,11 @@ func (h *Hub) broadcast(data []byte, submitAt int64) {
 		return
 	}
 
-	// 静音检测：跳过静音数据的转换和广播
-	if silence.IsSilent(data, h.format.BitsPerSample) {
-		h.accMu.Lock()
-		pending := len(h.accumBuf)
-		h.accMu.Unlock()
-		logx.Debugf("webplayer", "WebPlayer: 静音跳过 %d 字节，当前累积 %d 字节", len(data), pending)
-		return
+	// 静音门控由捕获循环统一负责。这里仅更新活动状态，不能再次丢弃已通过
+	// 滞回窗口的静音块，否则短静音仍会被处理线程立即过滤。
+	if !silence.IsSilent(data, h.format.BitsPerSample) {
+		h.lastNonSilentUnixNano.Store(time.Now().UnixNano())
 	}
-
-	h.lastNonSilentUnixNano.Store(time.Now().UnixNano())
 
 	// 内部延迟起点：块内首个采样离开声卡的时刻 ≈ 提交时刻 - 该块的音频时长。
 	blockDur := blockDuration(len(data), h.format)
@@ -627,6 +622,21 @@ func convertBitDepth(data []byte, srcBits, dstBits int) []byte {
 func (h *Hub) IsStreamingAudio() bool {
 	last := h.lastNonSilentUnixNano.Load()
 	return last != 0 && time.Since(time.Unix(0, last)) < 5*time.Second
+}
+
+// NotifySilenceSkipped 通知客户端：服务端按静音门控丢弃了 ms 毫秒静音。
+// 浏览器收到后向播放缓冲注入等量静音——时间线保持连续、缓冲不塌陷，
+// 静音结束后音频无缝衔接，不会触发欠载重蓄水（旧机制可听「跳过」的来源）。
+// 捕获线程在丢弃过程中按约 500ms 分块调用，注入节奏与真实播放时间对齐。
+func (h *Hub) NotifySilenceSkipped(ms int64) {
+	if ms <= 0 || h.ClientCount() == 0 {
+		return
+	}
+	data := []byte(fmt.Sprintf(`{"type":"silence_skipped","ms":%d}`, ms))
+	for _, client := range h.snapshotClients() {
+		h.enqueueControl(client, websocket.TextMessage, data)
+	}
+	logx.Debugf("webplayer", "WebPlayer: 通知客户端注入静音 %dms", ms)
 }
 
 // Flush 请求处理线程刷新剩余的累积数据（异步：仅投递信号，由 processLoop 执行）。

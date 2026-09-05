@@ -230,9 +230,22 @@ func main() {
 
 		buf := make([]byte, *bufSize)
 		readCount := 0
-		silentCount := 0
+		detectedSilentCount := 0
+		discardedSilentCount := 0
 		silentRuns := 0 // 连续静音块计数（滞回）
 		wasSilent := true
+		// 丢弃中的静音按 500ms 一块实时通知客户端（silence_skipped），
+		// 浏览器向播放缓冲注入等量静音：时间线连续、缓冲不塌陷，
+		// 静音结束音频无缝衔接，不再触发欠载重蓄水（可听「跳过」的来源）。
+		notifyChunkFrames := int64(audioFormat.SampleRate) / 2
+		var pendingSilentFrames int64
+		notifySilence := func() {
+			if pendingSilentFrames == 0 || webHub == nil || audioFormat.SampleRate <= 0 {
+				return
+			}
+			webHub.NotifySilenceSkipped(pendingSilentFrames * 1000 / int64(audioFormat.SampleRate))
+			pendingSilentFrames = 0
+		}
 		flushOnSilence := func() {
 			if wasSilent {
 				return
@@ -255,24 +268,26 @@ func main() {
 				continue
 			}
 			if n == 0 {
-				silentCount++
-				silentRuns++
-				if silentRuns >= silenceDiscardAfter {
-					flushOnSilence()
-				}
-				logx.Debugf("capture", "Read 返回 0 字节 (静音)")
+				// 当前没有可读包不等于音频内容静音，不能推进静音滞回状态。
+				logx.Debugf("capture", "Read 返回 0 字节 (暂无可读包)")
 				continue
 			}
 
 			logx.Debugf("capture", "Read: %d 字节", n)
+			readCount++
 
 			// 静音检测：带单向滞回。连续 silenceDiscardAfter 个静音块（约 200ms）
 			// 才开始丢弃；之前弱音/短静音段落照常发送，浏览器缓冲不耗尽、不跳过。
 			if silence.IsSilent(buf[:n], audioFormat.BitsPerSample) {
-				silentCount++
+				detectedSilentCount++
 				silentRuns++
 				if silentRuns >= silenceDiscardAfter {
+					discardedSilentCount++
 					flushOnSilence()
+					pendingSilentFrames += int64(n) / int64(audioFormat.BytesPerFrame())
+					if pendingSilentFrames >= notifyChunkFrames {
+						notifySilence()
+					}
 				} else {
 					// 滞回窗口内：照常交给处理线程，避免切断即将恢复的音频
 					if webHub != nil {
@@ -281,25 +296,27 @@ func main() {
 					sentBytes += int64(n)
 					packets++
 				}
-				continue
+			} else {
+				silentRuns = 0
+				wasSilent = false
+				// 先把静音尾巴通知出去，再提交恢复的音频包：控制消息先于音频入队，
+				// 保证浏览器先注入静音、后播恢复的音频，时间线不乱序。
+				notifySilence()
+				// 交给处理线程做转换与广播（Submit 内部拷贝到池化 buffer，非阻塞）。
+				// 捕获线程只保留 Read + 静音检测 + 入队，避免转换 CPU/GC 拖慢 WASAPI 读取。
+				if webHub != nil {
+					webHub.Submit(buf[:n])
+				}
+				sentBytes += int64(n)
+				packets++
 			}
-			silentRuns = 0
-			wasSilent = false
-			// 交给处理线程做转换与广播（Submit 内部拷贝到池化 buffer，非阻塞）。
-			// 捕获线程只保留 Read + 静音检测 + 入队，避免转换 CPU/GC 拖慢 WASAPI 读取。
-			if webHub != nil {
-				webHub.Submit(buf[:n])
-			}
-
-			sentBytes += int64(n)
-			packets++
 
 			// 打印心跳日志（每 300 次读取约 3 秒）
-			readCount++
 			if webHub != nil && readCount%300 == 0 {
-				log.Printf("🎵 音频捕获中: 已读取 %d 包 (静音跳过 %d), Web 客户端: %d",
-					readCount, silentCount, webHub.ClientCount())
-				silentCount = 0
+				log.Printf("🎵 音频捕获中: 已读取 %d 包 (检测静音 %d, 实际跳过 %d), Web 客户端: %d",
+					readCount, detectedSilentCount, discardedSilentCount, webHub.ClientCount())
+				detectedSilentCount = 0
+				discardedSilentCount = 0
 			}
 		}
 	}()

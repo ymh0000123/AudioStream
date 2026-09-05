@@ -309,12 +309,21 @@ func (wl *wasapiLoopback) Read(data []byte) (int, error) {
 		return 0, fmt.Errorf("读取音频缓冲区失败: %w", err)
 	}
 
-	// AUDCLNT_BUFFERFLAGS_SILENT = 0x1，WASAPI 标记缓冲区为静音
+	// WASAPI 的 SILENT 标志表示这段帧仍占用真实播放时长，只是数据指针不可信。
+	// 返回等长零 PCM，让上层能保持时间线连续；0 字节仅表示当前没有可读包。
 	const AUDCLNT_BUFFERFLAGS_SILENT = 0x1
 	if flags&AUDCLNT_BUFFERFLAGS_SILENT != 0 {
-		logx.Debugf("wasapi", "WASAPI: 静音缓冲区标志 (flags=0x%X)", flags)
-		wl.captureCli.ReleaseBuffer(framesRead)
-		return 0, nil
+		dataSize := framesRead * wl.blockAlign
+		if len(data) < int(dataSize) {
+			wl.captureCli.ReleaseBuffer(framesRead)
+			return 0, fmt.Errorf("缓冲区太小: 需要 %d, 只有 %d", dataSize, len(data))
+		}
+		clear(data[:dataSize])
+		if err := wl.captureCli.ReleaseBuffer(framesRead); err != nil {
+			return 0, fmt.Errorf("释放静音缓冲区失败: %w", err)
+		}
+		logx.Debugf("wasapi", "WASAPI: 静音缓冲区 %d 帧 (flags=0x%X)", framesRead, flags)
+		return int(dataSize), nil
 	}
 
 	// 计算数据大小

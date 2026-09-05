@@ -94,6 +94,7 @@
       <section class="panel">
         <h2 class="panel-title">播放设置</h2>
         <label class="volume"><span aria-hidden="true">VOL</span><input id="volume" type="range" min="0" max="100" value="80" aria-label="本地播放音量"><output id="volumeValue">80%</output></label>
+        <label class="volume" title="缓冲越大越抗网络抖动，越小延迟越低"><span aria-hidden="true">BUF</span><input id="bufferSize" type="range" min="60" max="500" step="10" aria-label="播放缓冲"><output id="bufferSizeValue">120ms</output></label>
         <label class="setting"><span>传输码率</span><select id="bitrate" aria-label="传输码率" disabled><option value="128">128 kbps</option><option value="256">256 kbps</option><option value="512">512 kbps</option><option value="768">768 kbps</option><option value="1024">1024 kbps</option><option value="1536">1536 kbps</option><option value="2048">2048 kbps</option><option value="3072" selected>3072 kbps</option></select></label>
       </section>
       <section class="panel">
@@ -116,7 +117,9 @@ let ws, audioCtx, gainNode, analyser, audioFormat, nextPlayTime = 0, connected =
 // 模型在每 10ms 包边界上的独立重采样杂音（细微电流声）。
 let workletNode = null, useWorklet = false, workletModuleReady = null, workletBufferedMs = 0;
 // 以下为无 AudioWorklet 时的回退路径参数（老式 BufferSource 逐包调度）。
-const scheduledSources = new Set(), targetBufferSeconds = .25, maxBufferSeconds = 2.0;
+const scheduledSources = new Set(), maxBufferSeconds = 2.0;
+// 播放目标缓冲(ms)：端到端固定延迟的最大头。局域网默认 120ms，可在「播放设置」里 60–500ms 实时调整。
+let targetBufferMs = Math.min(500, Math.max(60, Number(localStorage.getItem('audiostream.bufferMs')) || 120));
 const driftCorrectDeadbandSeconds = .02; // 缓冲深度偏离 target 20ms 内不修正
 const driftCorrectMaxRate = .01;         // 播放速率最多偏离 ±1%（音高变化不可闻）
 const driftCorrectGain = .05;            // 缓冲偏差(秒)→速率偏移的比例增益
@@ -157,6 +160,12 @@ class RingPlayer extends AudioWorkletProcessor {
     this.statTick = 0;         // 节流缓冲深度上报
     this.inputRate = o.inputRate || sampleRate;
     this.port.onmessage = e => {
+      // 播放设置里的缓冲滑块：运行时改目标水位，无需重建节点。
+      // 目标降低时多出的水位由漂移修正(maxRate)温和消化，升高时由 refillRate 回补。
+      if (e.data && typeof e.data.setTargetMs === 'number') {
+        this.targetSamples = Math.max(1, Math.round(e.data.setTargetMs / 1000 * this.inputRate));
+        return;
+      }
       // 服务端静音门控丢弃的静音：向环内注入等量零样本补齐时间线，
       // 缓冲水位不塌陷，静音结束后音频无缝衔接（不触发欠载重蓄水）。
       if (e.data && typeof e.data.insertSilence === 'number') {
@@ -290,7 +299,7 @@ function setupWorkletNode() {
       numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [audioFormat.channels],
       processorOptions: {
         channels: audioFormat.channels, inputRate: audioFormat.sample_rate,
-        targetMs: targetBufferSeconds*1000, maxMs: maxBufferSeconds*1000,
+        targetMs: targetBufferMs, maxMs: maxBufferSeconds*1000,
         reprimeMs: 60, // 欠载恢复只需 60ms 蓄水，缩短「跳过」间隙
         deadbandMs: driftCorrectDeadbandSeconds*1000, maxRate: driftCorrectMaxRate*2, gain: driftCorrectGain,
         refillRate: 0.05,
@@ -362,10 +371,11 @@ function receivePCM(data) {
   for(let channel=0; channel<ch; channel++){ const channelData=buffer.getChannelData(channel); for(let frame=0;frame<frames;frame++){ const offset=(frame*ch+channel)*bytesPerSample; channelData[frame]=bytesPerSample===1 ? (view.getUint8(offset)-128)/128 : view.getInt16(offset,true)/32768; } }
   const source=audioCtx.createBufferSource(); source.buffer=buffer; source.connect(analyser); const now=audioCtx.currentTime;
   let rate = 1;
-  if (nextPlayTime-now>maxBufferSeconds) { clearPlaybackQueue(); nextPlayTime=now+targetBufferSeconds; }
-  else if (nextPlayTime<now) { nextPlayTime=now+targetBufferSeconds; }
+  const targetSeconds = targetBufferMs/1000;
+  if (nextPlayTime-now>maxBufferSeconds) { clearPlaybackQueue(); nextPlayTime=now+targetSeconds; }
+  else if (nextPlayTime<now) { nextPlayTime=now+targetSeconds; }
   else {
-    const drift = (nextPlayTime-now) - targetBufferSeconds;
+    const drift = (nextPlayTime-now) - targetSeconds;
     if (Math.abs(drift) > driftCorrectDeadbandSeconds) {
       rate = 1 + Math.max(-driftCorrectMaxRate, Math.min(driftCorrectMaxRate, drift * driftCorrectGain));
       source.playbackRate.value = rate;
@@ -379,6 +389,8 @@ function drawMeters() { requestAnimationFrame(drawMeters); if (!analyser || !con
 
 $('connectButton').addEventListener('click',connect);
 $('volume').addEventListener('input',e=>{ const value=e.target.value; $('volumeValue').textContent=value+'%'; if(gainNode) gainNode.gain.value=value/100; });
+$('bufferSize').value=targetBufferMs; $('bufferSizeValue').textContent=targetBufferMs+'ms';
+$('bufferSize').addEventListener('input',e=>{ targetBufferMs=Number(e.target.value); $('bufferSizeValue').textContent=targetBufferMs+'ms'; try { localStorage.setItem('audiostream.bufferMs',String(targetBufferMs)); } catch(_) {} if (workletNode) workletNode.port.postMessage({setTargetMs:targetBufferMs}); });
 $('previous').addEventListener('click',()=>command('previous')); $('next').addEventListener('click',()=>command('next')); $('playPause').addEventListener('click',()=>command('play_pause'));
 $('bitrate').addEventListener('change',e=>command('set_bitrate',{bitrate:Number(e.target.value)}));
 $('seek').addEventListener('input',()=>{ seeking=true; $('elapsed').textContent=formatTime(currentState.duration*$('seek').value/1000); }); $('seek').addEventListener('change',()=>{ const position=Math.round(currentState.duration*$('seek').value/1000); currentState.position=position; command('seek_to',{position}); seeking=false; });

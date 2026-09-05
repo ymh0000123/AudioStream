@@ -2,10 +2,11 @@ package webplayer
 
 import (
 	_ "embed"
-	"fmt"
 	"log"
+	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 
 	"audiostream/internal/logx"
 )
@@ -13,28 +14,21 @@ import (
 //go:embed mediaseek.ps1
 var seekScript string
 
-// psPath holds the path to PowerShell, used by mediaseek/mediastate functions.
-var psPath = func() string {
-	p, err := exec.LookPath("powershell.exe")
-	if err == nil {
-		return p
-	}
-	p2, err2 := exec.LookPath("pwsh.exe")
-	if err2 == nil {
-		return p2
-	}
-	return ""
-}()
+//go:embed mediavolume.ps1
+var volumeScript string
 
 func ExecuteSeek(positionMs int64) {
-	if psPath == "" {
+	if _, err := exec.LookPath("powershell.exe"); err != nil {
 		log.Printf("[MediaSeek] PowerShell 不可用，无法 seek")
 		return
 	}
 
-	cmd := exec.Command(psPath, "-NoProfile", "-NonInteractive",
-		"-Command", seekScript,
-		"-PositionMs", strconv.FormatInt(positionMs, 10))
+	// 命令文本为纯常量脚本（经 stdin 递交，argv 全字面量），进度值走环境变量
+	// 数据通道（对子进程是数据而非代码）：网络来源的数值不参与任何命令构建。
+	// 脚本内 [long]$env:AUDIOSTREAM_SEEK_MS 读取。
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "-")
+	cmd.Stdin = strings.NewReader(seekScript)
+	cmd.Env = append(os.Environ(), "AUDIOSTREAM_SEEK_MS="+strconv.FormatInt(positionMs, 10))
 	logx.Debugf("media", "[MediaSeek] 执行 seek: positionMs=%d", positionMs)
 
 	out, err := cmd.CombinedOutput()
@@ -46,7 +40,7 @@ func ExecuteSeek(positionMs int64) {
 }
 
 func ExecuteSetVolume(volume int) {
-	if psPath == "" {
+	if _, err := exec.LookPath("powershell.exe"); err != nil {
 		log.Printf("[MediaSeek] PowerShell 不可用，无法设置音量")
 		return
 	}
@@ -58,24 +52,9 @@ func ExecuteSetVolume(volume int) {
 	}
 	logx.Debugf("media", "[MediaSeek] 设置音量: 请求=%d, 钳制后=%d", volume, vol)
 
-	psCmd := fmt.Sprintf(`
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$null = [Windows.Devices.Midi.Internal.MidiSrv,Windows.Devices.Midi,ContentType=WindowsRuntime]
-$as = [Windows.Media.Devices.AudioDeviceController,Windows.Media.Devices,ContentType=WindowsRuntime]
-try {
-  $ep = [Windows.Media.Devices.AudioDeviceController]::GetDefaultAudioRenderEndpoint()
-  $ep2 = $ep.GetAwaiter().GetResult()
-  $vc = $ep2.GetVolumeControl()
-  $vc2 = $vc.GetAwaiter().GetResult()
-  $vc2.SetVolume(%d)
-  Write-Output "ok"
-} catch {
-  Write-Output $_.Exception.Message
-  exit 1
-}
-`, vol)
-
-	cmd := exec.Command(psPath, "-NoProfile", "-NonInteractive", "-Command", psCmd)
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "-")
+	cmd.Stdin = strings.NewReader(volumeScript)
+	cmd.Env = append(os.Environ(), "AUDIOSTREAM_VOLUME="+strconv.Itoa(vol))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		log.Printf("[MediaSeek] 设置音量失败: %v, out: %s", err, string(out))
 	} else {

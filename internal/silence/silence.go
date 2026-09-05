@@ -27,6 +27,52 @@ func IsSilent(data []byte, bitsPerSample int) bool {
 	}
 }
 
+// Peak 返回 PCM 数据的绝对峰值（线性幅值，1.0 对应满幅）。
+// 用于诊断：区分「真数字静音」与「仅低于静音阈值的弱音内容」。
+// 位深不支持时返回 0。
+func Peak(data []byte, bitsPerSample int) float64 {
+	switch bitsPerSample {
+	case 16:
+		return peakInt16(data)
+	case 32:
+		return peakFloat32(data)
+	default:
+		return 0
+	}
+}
+
+func peakInt16(data []byte) float64 {
+	sampleCount := len(data) / 2
+	max := int16(0)
+	for i := 0; i < sampleCount; i++ {
+		sample := int16(data[i*2]) | int16(data[i*2+1])<<8
+		if sample < 0 {
+			sample = -sample
+		}
+		if sample > max {
+			max = sample
+		}
+	}
+	return float64(max) / 32768
+}
+
+func peakFloat32(data []byte) float64 {
+	sampleCount := len(data) / 4
+	var max float32
+	for i := 0; i < sampleCount; i++ {
+		bits := uint32(data[i*4]) | uint32(data[i*4+1])<<8 |
+			uint32(data[i*4+2])<<16 | uint32(data[i*4+3])<<24
+		f := math.Float32frombits(bits)
+		if f < 0 {
+			f = -f
+		}
+		if f > max {
+			max = f
+		}
+	}
+	return float64(max)
+}
+
 func isSilentInt16(data []byte) bool {
 	sampleCount := len(data) / 2
 	for i := 0; i < sampleCount; i++ {

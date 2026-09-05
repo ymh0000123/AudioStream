@@ -70,3 +70,18 @@ func TestIsSilentUnknownBitDepth(t *testing.T) {
 		t.Error("未知位深应返回 false（非静音）")
 	}
 }
+
+func TestPeak(t *testing.T) {
+	if got := Peak(int16Bytes(0, -16384, 100), 16); got != 0.5 {
+		t.Errorf("int16 峰值 = %v, want 0.5", got)
+	}
+	if got := Peak(float32Bytes(0.25, -0.5), 32); got != 0.5 {
+		t.Errorf("float32 峰值 = %v, want 0.5", got)
+	}
+	if got := Peak(nil, 16); got != 0 {
+		t.Errorf("空数据峰值 = %v, want 0", got)
+	}
+	if got := Peak(int16Bytes(0), 24); got != 0 {
+		t.Errorf("未知位深峰值 = %v, want 0", got)
+	}
+}

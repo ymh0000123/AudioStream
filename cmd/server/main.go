@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -39,9 +40,19 @@ var (
 	smtcOn   = flag.Bool("smtc", false, "启用 SMTC 媒体状态查询 (默认关闭：SMTC 由 explorer.exe 承载，会冻结资源管理器)")
 )
 
-// silenceDiscardAfter 是静音门控的单向滞回：连续这么多静音块（约 200ms）才真正开始丢弃。
+// silenceDiscardAfter 是静音门控的单向滞回：连续这么多静音块（约 500ms）才真正开始丢弃。
+// 500ms 以内的静音段（歌曲间隙、gapless 转场、换气停顿）整段照发——客户端缓冲天然覆盖，
+// 不依赖客户端是否支持静音注入；更长的真实停顿才丢弃并通知客户端注入补齐。
 // 声音恢复时立即恢复发送，避免弱音段落被切断导致浏览器缓冲耗尽、听感「跳过」。
-const silenceDiscardAfter = 20
+const silenceDiscardAfter = 50
+
+// dbfs 把线性峰值格式化为 dBFS 字符串，用于静音段诊断。
+func dbfs(peak float64) string {
+	if peak <= 0 {
+		return "-inf"
+	}
+	return fmt.Sprintf("%.1f", 20*math.Log10(peak))
+}
 
 func main() {
 	flag.Parse()
@@ -246,6 +257,12 @@ func main() {
 			webHub.NotifySilenceSkipped(pendingSilentFrames * 1000 / int64(audioFormat.SampleRate))
 			pendingSilentFrames = 0
 		}
+		// 诊断计量：心跳窗口峰值电平 + 静音段（段内/前块/后块峰值），
+		// 用于区分「真数字静音」与「低于阈值的弱音内容」。
+		windowPeak := 0.0
+		runPeak := 0.0
+		runFrames := int64(0)
+		lastLoudPeak := 0.0
 		flushOnSilence := func() {
 			if wasSilent {
 				return
@@ -276,11 +293,20 @@ func main() {
 			logx.Debugf("capture", "Read: %d 字节", n)
 			readCount++
 
-			// 静音检测：带单向滞回。连续 silenceDiscardAfter 个静音块（约 200ms）
+			peak := silence.Peak(buf[:n], audioFormat.BitsPerSample)
+			if peak > windowPeak {
+				windowPeak = peak
+			}
+
+			// 静音检测：带单向滞回。连续 silenceDiscardAfter 个静音块（约 500ms）
 			// 才开始丢弃；之前弱音/短静音段落照常发送，浏览器缓冲不耗尽、不跳过。
 			if silence.IsSilent(buf[:n], audioFormat.BitsPerSample) {
 				detectedSilentCount++
 				silentRuns++
+				runFrames += int64(n) / int64(audioFormat.BytesPerFrame())
+				if peak > runPeak {
+					runPeak = peak
+				}
 				if silentRuns >= silenceDiscardAfter {
 					discardedSilentCount++
 					flushOnSilence()
@@ -297,7 +323,16 @@ func main() {
 					packets++
 				}
 			} else {
+				if silentRuns > 0 {
+					// 静音段结束：段内峰值若接近阈值说明是弱音内容而非数字静音
+					runMs := runFrames * 1000 / int64(audioFormat.SampleRate)
+					logx.Debugf("capture", "静音段结束: 时长 %dms, 段内峰值 %s dBFS, 前块峰值 %s dBFS, 后块峰值 %s dBFS",
+						runMs, dbfs(runPeak), dbfs(lastLoudPeak), dbfs(peak))
+				}
 				silentRuns = 0
+				runFrames = 0
+				runPeak = 0
+				lastLoudPeak = peak
 				wasSilent = false
 				// 先把静音尾巴通知出去，再提交恢复的音频包：控制消息先于音频入队，
 				// 保证浏览器先注入静音、后播恢复的音频，时间线不乱序。
@@ -313,10 +348,11 @@ func main() {
 
 			// 打印心跳日志（每 300 次读取约 3 秒）
 			if webHub != nil && readCount%300 == 0 {
-				log.Printf("🎵 音频捕获中: 已读取 %d 包 (检测静音 %d, 实际跳过 %d), Web 客户端: %d",
-					readCount, detectedSilentCount, discardedSilentCount, webHub.ClientCount())
+				log.Printf("🎵 音频捕获中: 已读取 %d 包 (检测静音 %d, 实际跳过 %d, 峰值 %s dBFS), Web 客户端: %d",
+					readCount, detectedSilentCount, discardedSilentCount, dbfs(windowPeak), webHub.ClientCount())
 				detectedSilentCount = 0
 				discardedSilentCount = 0
+				windowPeak = 0
 			}
 		}
 	}()

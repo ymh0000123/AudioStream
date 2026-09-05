@@ -139,6 +139,7 @@ class RingPlayer extends AudioWorkletProcessor {
     this.maxSamples = (o.maxMs || 2000) / 1000 * (o.inputRate || sampleRate);
     this.deadband = (o.deadbandMs || 20) / 1000 * (o.inputRate || sampleRate);
     this.maxRate = o.maxRate || 0.02;   // 读速最多偏离 ±2%
+    this.refillRate = o.refillRate || 0.05; // 缓冲偏低方向的回补上限：快回补缩短欠载后的脆弱窗口
     this.gain = o.gain || 0.05;
     this.ringLen = Math.ceil(((o.maxMs || 2000) + 1000) / 1000 * (o.inputRate || sampleRate));
     this.ring = Array.from({length: this.channels}, () => new Float32Array(this.ringLen));
@@ -198,10 +199,14 @@ class RingPlayer extends AudioWorkletProcessor {
       this.fadePos = 0;
     }
     // 漂移修正：缓冲偏离 target 超过死区时，微调读速把它拉回。
+    // 非对称限幅：偏低方向（回补）允许到 refillRate——欠载重蓄水后若仍按 2% 慢慢
+    // 回补，接下来数秒缓冲都偏低，再来一段静音丢弃就容易二次欠载（偶发「跳过」
+    // 的残留场景）；偏高方向维持 2% 温和消化。两个方向的音高偏移都在可闻边缘。
     let speed = this.baseRatio;
     const drift = this.available - this.targetSamples;
     if (Math.abs(drift) > this.deadband) {
-      const corr = Math.max(-this.maxRate, Math.min(this.maxRate, (drift / this.targetSamples) * this.gain));
+      const limit = drift < 0 ? this.refillRate : this.maxRate;
+      const corr = Math.max(-limit, Math.min(limit, (drift / this.targetSamples) * this.gain));
       speed *= (1 + corr);
     }
     for (let f = 0; f < frames; f++) {
@@ -288,6 +293,7 @@ function setupWorkletNode() {
         targetMs: targetBufferSeconds*1000, maxMs: maxBufferSeconds*1000,
         reprimeMs: 60, // 欠载恢复只需 60ms 蓄水，缩短「跳过」间隙
         deadbandMs: driftCorrectDeadbandSeconds*1000, maxRate: driftCorrectMaxRate*2, gain: driftCorrectGain,
+        refillRate: 0.05,
         fadeInMs: 8, fadeOutMs: 3,
       },
     });

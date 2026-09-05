@@ -9,6 +9,8 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
+	"time"
 )
 
 var (
@@ -96,6 +98,26 @@ func Debugf(category, format string, args ...interface{}) {
 		return
 	}
 	logger().Printf("[DEBUG][%s] "+format, append([]interface{}{category}, args...)...)
+}
+
+// rateLimits 记录每个 key 上次 DebugfEvery 放行的时间（单调时钟）。
+var rateLimits sync.Map
+
+// DebugfEvery 是带限频的 Debugf：同一 key 在 minInterval 内只输出第一条，
+// 之后静默直到间隔期满。用于热路径（每音频包一次）的调试行，
+// 避免开启 -log 后刷屏；key 建议用 "类别.位置" 命名。
+func DebugfEvery(key string, minInterval time.Duration, category, format string, args ...interface{}) {
+	if !categories[category] {
+		return
+	}
+	now := time.Now()
+	if v, ok := rateLimits.Load(key); ok {
+		if last, ok := v.(time.Time); ok && now.Sub(last) < minInterval {
+			return
+		}
+	}
+	rateLimits.Store(key, now)
+	Debugf(category, format, args...)
 }
 
 // Fatalf 输出致命错误并退出：即便正常日志被静音也始终可见，

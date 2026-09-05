@@ -322,7 +322,7 @@ func (wl *wasapiLoopback) Read(data []byte) (int, error) {
 		if err := wl.captureCli.ReleaseBuffer(framesRead); err != nil {
 			return 0, fmt.Errorf("释放静音缓冲区失败: %w", err)
 		}
-		logx.Debugf("wasapi", "WASAPI: 静音缓冲区 %d 帧 (flags=0x%X)", framesRead, flags)
+		logx.DebugfEvery("wasapi.silentflag", 2*time.Second, "wasapi", "WASAPI: 静音缓冲区 %d 帧 (flags=0x%X)", framesRead, flags)
 		return int(dataSize), nil
 	}
 

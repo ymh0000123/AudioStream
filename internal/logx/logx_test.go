@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // setup 把两路日志重定向到缓冲区，并在用例结束后复原全局状态。
@@ -107,5 +108,40 @@ func TestInitAppliesPrefixAndResetsCategories(t *testing.T) {
 	}
 	if !Enabled("latency") {
 		t.Fatal("重新 Init 后新类别应生效")
+	}
+}
+
+func TestDebugfEveryRateLimitsByKey(t *testing.T) {
+	buf := setup(t, Config{Categories: "capture"})
+
+	for i := 0; i < 5; i++ {
+		DebugfEvery("capture.hot", time.Second, "capture", "热路径第 %d 次", i)
+	}
+	// 不同 key 互不影响
+	DebugfEvery("capture.other", time.Second, "capture", "另一条")
+
+	out := buf.String()
+	if n := strings.Count(out, "热路径"); n != 1 {
+		t.Fatalf("限频窗口内热路径日志应只输出 1 条, got %d: %q", n, out)
+	}
+	if !strings.Contains(out, "另一条") {
+		t.Fatalf("不同 key 不应被互相限频: %q", out)
+	}
+
+	// 间隔期满后应再次放行
+	rateLimits.Store("capture.hot", time.Now().Add(-2*time.Second))
+	DebugfEvery("capture.hot", time.Second, "capture", "热路径期满")
+	if !strings.Contains(buf.String(), "热路径期满") {
+		t.Fatalf("间隔期满后应放行: %q", buf.String())
+	}
+}
+
+func TestDebugfEveryRespectsCategory(t *testing.T) {
+	buf := setup(t, Config{Categories: "webplayer"})
+
+	DebugfEvery("capture.hot2", time.Second, "capture", "未启用类别")
+
+	if out := buf.String(); strings.Contains(out, "未启用类别") {
+		t.Fatalf("未启用类别不应输出: %q", out)
 	}
 }

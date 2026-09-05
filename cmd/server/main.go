@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/grandcat/zeroconf"
 	qr "github.com/skip2/go-qrcode"
@@ -259,9 +260,11 @@ func main() {
 		}
 		// 诊断计量：心跳窗口峰值电平 + 静音段（段内/前块/后块峰值），
 		// 用于区分「真数字静音」与「低于阈值的弱音内容」。
+		// 静音段日志只在段内发生过丢弃时输出，避免频繁短静音段刷屏。
 		windowPeak := 0.0
 		runPeak := 0.0
 		runFrames := int64(0)
+		runDiscarded := false
 		lastLoudPeak := 0.0
 		flushOnSilence := func() {
 			if wasSilent {
@@ -286,11 +289,10 @@ func main() {
 			}
 			if n == 0 {
 				// 当前没有可读包不等于音频内容静音，不能推进静音滞回状态。
-				logx.Debugf("capture", "Read 返回 0 字节 (暂无可读包)")
+				logx.DebugfEvery("capture.read0", 2*time.Second, "capture", "Read 返回 0 字节 (暂无可读包)")
 				continue
 			}
 
-			logx.Debugf("capture", "Read: %d 字节", n)
 			readCount++
 
 			peak := silence.Peak(buf[:n], audioFormat.BitsPerSample)
@@ -309,6 +311,7 @@ func main() {
 				}
 				if silentRuns >= silenceDiscardAfter {
 					discardedSilentCount++
+					runDiscarded = true
 					flushOnSilence()
 					pendingSilentFrames += int64(n) / int64(audioFormat.BytesPerFrame())
 					if pendingSilentFrames >= notifyChunkFrames {
@@ -323,15 +326,16 @@ func main() {
 					packets++
 				}
 			} else {
-				if silentRuns > 0 {
-					// 静音段结束：段内峰值若接近阈值说明是弱音内容而非数字静音
+				if runDiscarded {
+					// 静音段结束且段内发生过丢弃：段内峰值接近阈值说明是弱音内容而非数字静音
 					runMs := runFrames * 1000 / int64(audioFormat.SampleRate)
-					logx.Debugf("capture", "静音段结束: 时长 %dms, 段内峰值 %s dBFS, 前块峰值 %s dBFS, 后块峰值 %s dBFS",
+					logx.Debugf("capture", "静音段结束(有丢弃): 时长 %dms, 段内峰值 %s dBFS, 前块峰值 %s dBFS, 后块峰值 %s dBFS",
 						runMs, dbfs(runPeak), dbfs(lastLoudPeak), dbfs(peak))
 				}
 				silentRuns = 0
 				runFrames = 0
 				runPeak = 0
+				runDiscarded = false
 				lastLoudPeak = peak
 				wasSilent = false
 				// 先把静音尾巴通知出去，再提交恢复的音频包：控制消息先于音频入队，

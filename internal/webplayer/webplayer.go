@@ -253,7 +253,6 @@ func (h *Hub) broadcast(data []byte, submitAt int64) {
 
 	// 如果源数据是 32-bit float，转换为 16-bit int
 	if h.format.BitsPerSample == 32 {
-		logx.Debugf("webplayer", "WebPlayer: 32-bit → 16-bit 转换 %d 字节", len(data))
 		data = h.convert32bitTo16bit(data)
 	}
 
@@ -268,7 +267,6 @@ func (h *Hub) broadcast(data []byte, submitAt int64) {
 	accLen := len(h.accumBuf)
 	targetSize := audioPacketSize(h.webFormat)
 	h.lat.convert.observe(time.Since(convStart))
-	logx.Debugf("webplayer", "WebPlayer: 累积缓冲 %d/%d 字节 (目标 %d)", accLen, cap(h.accumBuf), targetSize)
 	if targetSize <= 0 || accLen < targetSize {
 		h.accMu.Unlock()
 		return
@@ -324,7 +322,8 @@ func (h *Hub) snapshotClients() []*clientConnection {
 // originNano 为包内首个采样离开声卡的估算时刻，随包传递到写线程结算总延迟。
 func (h *Hub) broadcastPCM(data []byte, originNano int64) {
 	clients := h.snapshotClients()
-	logx.Debugf("webplayer", "WebPlayer: 广播 %d 字节到 %d 个客户端", len(data), len(clients))
+	// 每包一条的量级，按 key 限频到 2s 一条，避免 -log webplayer 刷屏
+	logx.DebugfEvery("webplayer.broadcast", 2*time.Second, "webplayer", "WebPlayer: 广播 %d 字节到 %d 个客户端", len(data), len(clients))
 	for _, client := range clients {
 		clientFmt := h.getClientFormat(client.conn)
 		clientData := h.convertForClient(client, data, clientFmt)

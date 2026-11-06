@@ -80,7 +80,7 @@ Functions in `wasapi.go` **must** call `runtime.LockOSThread()` before `ole.CoIn
 1. Server sends JSON format: `{"type":"format","sample_rate":...,"channels":...,"bits_per_sample":16}`
 2. Server sends binary 16-bit PCM frames (one capture block ≈10ms per message, shipped immediately — no fixed-size packetization wait)
 3. Server pushes media state JSON (500ms poll): `{"type":"state","playing":...,"muted":...}` — `muted` 为默认渲染端点静音状态
-4. Server pushes silence notification: `{"type":"silence_skipped","ms":N}` — 静音门控丢弃静音时按约 500ms 分块推送；客户端向播放缓冲注入等量静音保持时间线连续（见 `internal/webplayer/player.html` 的 `feedSilence`）
+4. Server pushes silence notification: `{"type":"silence_skipped","ms":N}` — 静音门控丢弃静音时按约 100ms 分块推送；客户端向播放缓冲注入等量静音保持时间线连续（见 `internal/webplayer/player.html` 的 `feedSilence`）。**分块必须明显小于浏览器缓冲（默认 120ms）**：500ms 一块时客户端要空等 500ms 才收到第一批注入，缓冲先被抽干；随后一次性塞入 500ms 静音，水位涨到 ~1s，恢复播放时被 `trimBacklog` 硬切回目标——切点落在音乐起始处，听感就是「跳过」
 5. Client text commands: `{"type":"command","action":"play_pause|previous|next|seek_to|set_volume|get_state|set_bitrate|set_mute",...}`；`set_mute` 携带 `"mute":true|false`，静音电脑扬声器（loopback 采集在端点静音之前，串流不受影响，见 `internal/webplayer/endpointmute.go`）
 
 ## CLI Flags
@@ -113,6 +113,12 @@ Banner / QR code / update notice / device list go through `fmt.Print*` to stdout
 Stages, in pipeline order: `capture_block` (audio duration of one `Read` block — the inherent device-buffer cost) → `ingest_queue` (capture → process goroutine) → `convert` (silence check + 32→16 bit + append) → `packetize` (block → send-packet handoff; ≈0 since each capture block is shipped whole — WASAPI block length is not exactly 10ms, and accumulating to a fixed packet size used to add ~10ms of waiting per packet) → `client_queue` → `socket_write`. `total` is measured end to end per packet (device → `WriteMessage` returned) via a timestamp carried in `ingestItem.at` → `Hub.accumOriginNano` → `audioFrame.originNano`, so it is not the sum of the stage averages. `ingest_dropped` / `client_dropped` count packets dropped by the drop-oldest backpressure.
 
 Browser-side playback buffering is **not** included — that is the page's 「缓冲」 readout (worklet ring-buffer depth; target = BUF slider, default 120ms). The page also shows 「输出延迟」 (`AudioContext.baseLatency + outputLatency`, device-dependent, typically 40–60ms on Windows) — not reducible from JS. Backlog handling: the worklet skips back to target when buffered exceeds target+400ms (`resyncMs`), digests smaller excess at ≤4%/s, so latency recovers in seconds after a stall instead of tens of seconds.
+
+Client-side stutter triage lives in the same panel:
+- 「断音」 = worklet underrun count (ring buffer drained → fade out + re-prime). It is the decisive signal: if it grows, the target buffer is too shallow for the link/jank; if it stays 0 while dropouts are audible, the cause is upstream (capture / source app), not the player.
+- 「播放引擎」 = actual path. `AudioWorklet` is the ring-buffer path; anything else means `addModule` failed and the page silently fell back to per-packet `BufferSource` scheduling, which is far more glitch-prone.
+- Adaptive target: repeated underruns within 8s raise an extra margin (+20ms each, cap 200ms) on top of the slider; 30s clean decays it back in 20ms steps (one 20ms step per 5s). A single isolated stall never moves it. Baseline latency stays at the slider value.
+- Main-thread discipline: `receivePCM` runs ~100×/s. Stats DOM writes are throttled to 5Hz and the waveform canvas is only resized when its CSS size changes — assigning `canvas.width` every frame reallocates the bitmap and forces synchronous layout 60×/s, which delays WebSocket message handling enough to starve the audio thread.
 
 ## Git Workflow
 - No git repository detected. The project is a standalone working directory.

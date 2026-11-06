@@ -246,10 +246,14 @@ func main() {
 		discardedSilentCount := 0
 		silentRuns := 0 // 连续静音块计数（滞回）
 		wasSilent := true
-		// 丢弃中的静音按 500ms 一块实时通知客户端（silence_skipped），
+		// 丢弃中的静音按 100ms 一块实时通知客户端（silence_skipped），
 		// 浏览器向播放缓冲注入等量静音：时间线连续、缓冲不塌陷，
 		// 静音结束音频无缝衔接，不再触发欠载重蓄水（可听「跳过」的来源）。
-		notifyChunkFrames := int64(audioFormat.SampleRate) / 2
+		// 分块必须明显小于浏览器缓冲（默认 120ms）：按 500ms 一块时，静音一开始
+		// 浏览器要空等 500ms 才收到第一批注入，缓冲先被抽干（欠载重蓄水、听感「断
+		// 一下」）；随后又一次性塞进 500ms 静音，缓冲涨到 620ms，恢复播放时被积压
+		// 回同步硬切回目标水位，切点正好落在音乐起始处。
+		notifyChunkFrames := int64(audioFormat.SampleRate) / 10
 		var pendingSilentFrames int64
 		notifySilence := func() {
 			if pendingSilentFrames == 0 || webHub == nil || audioFormat.SampleRate <= 0 {

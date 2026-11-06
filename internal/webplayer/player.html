@@ -103,7 +103,7 @@
       </section>
       <section class="panel">
         <h2 class="panel-title">连接详情</h2>
-        <dl class="details"><div><dt>音频格式</dt><dd id="format">--</dd></div><div><dt>缓冲</dt><dd id="buffer">--</dd></div><div><dt>输出延迟</dt><dd id="outlat" title="浏览器音频输出到扬声器/耳机的固有延迟（baseLatency + outputLatency），不受缓冲设置影响">--</dd></div><div><dt>接收速率</dt><dd id="rate">--</dd></div><div><dt>数据总量</dt><dd id="received">0 KB</dd></div></dl>
+        <dl class="details"><div><dt>音频格式</dt><dd id="format">--</dd></div><div><dt>播放引擎</dt><dd id="engine" title="AudioWorklet：环形缓冲连续播放（正常路径）。若显示「逐包调度」说明 AudioWorklet 加载失败，已退回老式逐包调度，卡顿会明显增多">--</dd></div><div><dt>缓冲</dt><dd id="buffer">--</dd></div><div><dt>断音</dt><dd id="underruns" title="播放缓冲被抽干、被迫重新蓄水的次数。持续增长说明网络抖动或页面卡顿超过了缓冲设置，可把缓冲调大">0</dd></div><div><dt>输出延迟</dt><dd id="outlat" title="浏览器音频输出到扬声器/耳机的固有延迟（baseLatency + outputLatency），不受缓冲设置影响">--</dd></div><div><dt>接收速率</dt><dd id="rate">--</dd></div><div><dt>数据总量</dt><dd id="received">0 KB</dd></div></dl>
       </section>
       <section class="panel"><button class="connect-button" id="connectButton" type="button">连接播放</button><p class="message" id="message" aria-live="polite">点击连接以启用浏览器音频</p></section>
     </aside>
@@ -115,7 +115,7 @@ let ws, audioCtx, gainNode, analyser, audioFormat, nextPlayTime = 0, connected =
 // 主回放路径：AudioWorklet + 环形缓冲（见 WORKLET_SRC）。单一连续音频流，
 // 漂移与采样率转换都用连续的小数读指针消化，从根上消除「一包一个 source node」
 // 模型在每 10ms 包边界上的独立重采样杂音（细微电流声）。
-let workletNode = null, useWorklet = false, workletModuleReady = null, workletBufferedMs = 0, workletResyncMs = 0, shownResyncMs = 0;
+let workletNode = null, useWorklet = false, workletModuleReady = null, workletBufferedMs = 0, workletResyncMs = 0, shownResyncMs = 0, workletUnderruns = 0, workletTargetMs = 0;
 // 以下为无 AudioWorklet 时的回退路径参数（老式 BufferSource 逐包调度）。
 const scheduledSources = new Set(), maxBufferSeconds = 2.0;
 // 播放目标缓冲(ms)：端到端固定延迟的最大头。局域网默认 120ms，可在「播放设置」里 60–500ms 实时调整。
@@ -138,10 +138,14 @@ class RingPlayer extends AudioWorkletProcessor {
     const o = opts.processorOptions || {};
     this.channels = o.channels || 2;
     this.baseRatio = (o.inputRate || sampleRate) / sampleRate; // 输入采样率 / 上下文采样率
-    this.targetSamples = (o.targetMs || 120) / 1000 * (o.inputRate || sampleRate); // 目标缓冲(输入样本)
+    this.baseTargetMs = o.targetMs || 120; // 用户（滑块）设定的目标水位
+    this.autoTargetMs = 0;      // 自适应附加水位：抖动反复导致欠载时自动加深
+    this.lastUnderrunAt = -1;   // 最近一次欠载的时刻（秒），用于判断「反复」与「已稳定」
+    this.targetSamples = this.baseTargetMs / 1000 * (o.inputRate || sampleRate); // 目标缓冲(输入样本)
     this.reprimeSamples = Math.max(1, Math.round((o.reprimeMs || 60) / 1000 * (o.inputRate || sampleRate))); // 欠载恢复的快速蓄水线
     this.resyncSamples = Math.max(0, Math.round((o.resyncMs ?? 400) / 1000 * (o.inputRate || sampleRate))); // 积压回同步阈值：超出 target 这么多直接跳回
     this.resyncMsTotal = 0; // 累计因回同步丢弃的积压(ms)，供界面提示
+    this.underruns = 0;     // 欠载次数：缓冲被抽干、被迫停播重新蓄水的次数（听感「断一下」）
     this.firstPrime = true; // 首次连接用满目标缓冲起步，欠载恢复只用 reprimeSamples 快速出声
     this.maxSamples = (o.maxMs || 2000) / 1000 * (o.inputRate || sampleRate);
     this.deadband = (o.deadbandMs || 20) / 1000 * (o.inputRate || sampleRate);
@@ -167,7 +171,9 @@ class RingPlayer extends AudioWorkletProcessor {
       // 播放设置里的缓冲滑块：运行时改目标水位，无需重建节点。
       // 目标降低时多出的水位由漂移修正(maxRate)温和消化，升高时由 refillRate 回补。
       if (e.data && typeof e.data.setTargetMs === 'number') {
-        this.targetSamples = Math.max(1, Math.round(e.data.setTargetMs / 1000 * this.inputRate));
+        this.baseTargetMs = Math.max(1, e.data.setTargetMs);
+        this.autoTargetMs = 0; // 用户手动设定即重置自适应，避免与滑块叠加
+        this.applyTarget();
         return;
       }
       // 服务端静音门控丢弃的静音：向环内注入等量零样本补齐时间线，
@@ -195,6 +201,11 @@ class RingPlayer extends AudioWorkletProcessor {
       this.available += frames;
       this.trimBacklog();
     };
+  }
+  // 目标水位 = 滑块设定 + 自适应附加。附加只在链路持续抖动时增长，
+  // 稳定 30s 后逐级回落，稳态延迟仍由滑块决定。
+  applyTarget() {
+    this.targetSamples = (this.baseTargetMs + this.autoTargetMs) / 1000 * this.inputRate;
   }
   // 积压回同步：缓冲远超目标（网络/标签页卡顿后突发涌入）时，超出部分都是
   // 「旧声音」，靠漂移修正上限消化要几十秒，延迟涨上去就一直下不来。超过
@@ -232,6 +243,16 @@ class RingPlayer extends AudioWorkletProcessor {
     }
     for (let f = 0; f < frames; f++) {
       if (this.available < speed + 2) { // 欠载：淡出到静音并重新蓄水
+        if (!this.priming) { // 同一次欠载只计一次（下面立刻置 priming）
+          this.underruns++;
+          // 8s 内再次欠载 = 当前链路抖动大于设定水位，附加水位 +20ms（上限 200ms）。
+          // 一次孤立的停顿不动水位，避免偶尔一次抖动就永久抬高延迟。
+          if (this.lastUnderrunAt >= 0 && currentTime - this.lastUnderrunAt < 8) {
+            const grown = Math.min(200, this.autoTargetMs + 20);
+            if (grown !== this.autoTargetMs) { this.autoTargetMs = grown; this.applyTarget(); }
+          }
+          this.lastUnderrunAt = currentTime;
+        }
         if (this.fadeState === 0) { this.fadeState = 1; this.fadePos = 0; }
         if (this.fadeState === 1) {
           const g = 1 - this.fadePos / this.fadeOutFrames;
@@ -266,7 +287,13 @@ class RingPlayer extends AudioWorkletProcessor {
       this.available -= speed;
     }
     if ((this.statTick = (this.statTick + 1) & 31) === 0) {
-      this.port.postMessage({buffered: this.available / this.inputRate * 1000, resyncMs: Math.round(this.resyncMsTotal)});
+      // 稳定 30s 后逐级收回自适应水位（每 5s 退 20ms），延迟回到滑块设定。
+      if (this.autoTargetMs > 0 && this.lastUnderrunAt >= 0 && currentTime - this.lastUnderrunAt > 30 && currentTime - (this.lastDecayAt || 0) > 5) {
+        this.lastDecayAt = currentTime;
+        this.autoTargetMs = Math.max(0, this.autoTargetMs - 20);
+        this.applyTarget();
+      }
+      this.port.postMessage({buffered: this.available / this.inputRate * 1000, resyncMs: Math.round(this.resyncMsTotal), underruns: this.underruns, targetMs: Math.round(this.baseTargetMs + this.autoTargetMs)});
     }
     return true;
   }
@@ -319,15 +346,17 @@ function setupWorkletNode() {
         fadeInMs: 8, fadeOutMs: 3,
       },
     });
-    workletNode.port.onmessage = e => { if (e.data && typeof e.data.buffered === 'number') { workletBufferedMs = e.data.buffered; if (typeof e.data.resyncMs === 'number') workletResyncMs = e.data.resyncMs; } };
+    workletNode.port.onmessage = e => { if (e.data && typeof e.data.buffered === 'number') { workletBufferedMs = e.data.buffered; if (typeof e.data.resyncMs === 'number') workletResyncMs = e.data.resyncMs; if (typeof e.data.underruns === 'number') workletUnderruns = e.data.underruns; if (typeof e.data.targetMs === 'number') workletTargetMs = e.data.targetMs; } };
+    $('engine').textContent = 'AudioWorklet';
     workletNode.connect(analyser);
-  } catch (_) { useWorklet = false; workletNode = null; }
+  } catch (_) { useWorklet = false; workletNode = null; $('engine').textContent = '逐包调度（回退）'; }
 }
 function teardownWorkletNode() { if (workletNode) { try { workletNode.disconnect(); } catch (_) {} workletNode = null; } }
 function clearPlaybackQueue() { scheduledSources.forEach(source=>{ try { source.stop(); } catch (_) {} }); scheduledSources.clear(); nextPlayTime=0; }
 async function connect() {
   if (connected) return disconnect();
   if (!(await initAudio())) return;
+  if (!useWorklet) $('engine').textContent = '逐包调度（回退）';
   try { await audioCtx.resume(); } catch (_) {}
   setConnection('connecting','正在连接'); setMessage('正在连接音频服务...'); $('connectButton').disabled=true;
   ws = new WebSocket(wsURL()); ws.binaryType='arraybuffer';
@@ -397,8 +426,12 @@ function receivePCM(data) {
   source.onended=()=>scheduledSources.delete(source); scheduledSources.add(source); source.start(nextPlayTime); nextPlayTime+=buffer.duration/rate;
   updateStats();
 }
-function updateStats() { if (workletResyncMs > shownResyncMs) { shownResyncMs = workletResyncMs; setMessage('检测到卡顿，已跳过 ' + shownResyncMs + 'ms 积压恢复低延迟'); } const elapsed=Math.max((Date.now()-connectedAt)/1000,.1), buffered=(useWorklet && workletNode) ? workletBufferedMs/1000 : Math.max(0,nextPlayTime-audioCtx.currentTime); $('received').textContent=receivedBytes>1048576 ? (receivedBytes/1048576).toFixed(2)+' MB' : (receivedBytes/1024).toFixed(1)+' KB'; $('rate').textContent=(receivedBytes/elapsed/1024).toFixed(0)+' KB/s'; $('buffer').textContent=Math.round(buffered*1000)+' ms'; }
-function drawMeters() { requestAnimationFrame(drawMeters); if (!analyser || !connected) return bars.forEach(b=>b.style.height='3px'); if (audioCtx) $('outlat').textContent=Math.round(((audioCtx.baseLatency||0)+(audioCtx.outputLatency||0))*1000)+' ms'; const samples=new Uint8Array(analyser.frequencyBinCount); analyser.getByteFrequencyData(samples); const width=$('waveform').width=$('waveform').clientWidth*devicePixelRatio, height=$('waveform').height=$('waveform').clientHeight*devicePixelRatio, ctx=$('waveform').getContext('2d'); ctx.clearRect(0,0,width,height); ctx.fillStyle='#42d3a2'; const step=width/48; for(let i=0;i<48;i++){ const value=samples[Math.floor(i*samples.length/48)]/255, h=Math.max(4,value*height*.9); ctx.fillRect(i*step,(height-h)/2,Math.max(2,step-2),h); } bars.forEach((bar,i)=>{ const value=samples[Math.floor(i*samples.length/bars.length)]/255; bar.style.height=(3+value*47)+'px'; bar.style.background=value>.7?'#f7b955':'#42d3a2'; }); }
+let statsAt = 0, meterW = 0, meterH = 0, meterSamples = null;
+// 读数按 5Hz 更新：音频包约 100 包/秒，若每包都写 DOM，主线程持续做样式重算，
+// WebSocket 消息就会排在渲染之后，音频线程的环形缓冲被抽干——听感正是「莫名其妙的卡顿」。
+function updateStats() { const now = performance.now(); if (now - statsAt < 200) return; statsAt = now; if (workletResyncMs > shownResyncMs) { shownResyncMs = workletResyncMs; setMessage('检测到卡顿，已跳过 ' + shownResyncMs + 'ms 积压恢复低延迟'); } const elapsed=Math.max((Date.now()-connectedAt)/1000,.1), buffered=(useWorklet && workletNode) ? workletBufferedMs/1000 : Math.max(0,nextPlayTime-audioCtx.currentTime); $('received').textContent=receivedBytes>1048576 ? (receivedBytes/1048576).toFixed(2)+' MB' : (receivedBytes/1024).toFixed(1)+' KB'; $('rate').textContent=(receivedBytes/elapsed/1024).toFixed(0)+' KB/s'; $('buffer').textContent=Math.round(buffered*1000)+' ms'+(workletTargetMs > targetBufferMs ? ' / 目标 '+workletTargetMs : ''); $('underruns').textContent=workletUnderruns; if (audioCtx) $('outlat').textContent=Math.round(((audioCtx.baseLatency||0)+(audioCtx.outputLatency||0))*1000)+' ms'; }
+function drawMeters() { requestAnimationFrame(drawMeters); if (!analyser || !connected) return bars.forEach(b=>b.style.height='3px'); const canvas=$('waveform'); const width=Math.round(canvas.clientWidth*devicePixelRatio), height=Math.round(canvas.clientHeight*devicePixelRatio); // 只在尺寸变化时重设位图：给 canvas.width 赋值会重建整个位图并强制同步布局，每帧一次等于 60 次/秒重排
+  if (width !== meterW || height !== meterH) { canvas.width = width; canvas.height = height; meterW = width; meterH = height; } if (!meterSamples || meterSamples.length !== analyser.frequencyBinCount) meterSamples = new Uint8Array(analyser.frequencyBinCount); const samples=meterSamples; analyser.getByteFrequencyData(samples); const ctx=canvas.getContext('2d'); ctx.clearRect(0,0,width,height); ctx.fillStyle='#42d3a2'; const step=width/48; for(let i=0;i<48;i++){ const value=samples[Math.floor(i*samples.length/48)]/255, h=Math.max(4,value*height*.9); ctx.fillRect(i*step,(height-h)/2,Math.max(2,step-2),h); } bars.forEach((bar,i)=>{ const value=samples[Math.floor(i*samples.length/bars.length)]/255; bar.style.height=(3+value*47)+'px'; bar.style.background=value>.7?'#f7b955':'#42d3a2'; }); }
 
 $('connectButton').addEventListener('click',connect);
 $('volume').addEventListener('input',e=>{ const value=e.target.value; $('volumeValue').textContent=value+'%'; if(gainNode) gainNode.gain.value=value/100; });

@@ -26,8 +26,11 @@ import (
 var pageContent embed.FS
 
 const (
-	clientAudioQueueSize   = 64 // 客户端发送队列：640ms 抖动吸收（网络抖动时丢最旧保实时，抖动越大越不易「跳过」）
-	clientControlQueueSize = 8
+	clientAudioQueueSize = 64 // 客户端发送队列：640ms 抖动吸收（网络抖动时丢最旧保实时，抖动越大越不易「跳过」）
+	// 静音通知（silence_skipped）走这条队列，静音门控期间约 50~100 条/秒。
+	// 队列满时 enqueueControl 会丢最旧的一条，丢掉的是一条静音补偿——客户端
+	// 时间轴就少走 10~20ms，累加起来就是把播放缓冲抽干。所以留足够深度。
+	clientControlQueueSize = 128
 	clientWriteTimeout     = 2 * time.Second
 	clientPingInterval     = 60 * time.Second // 服务端 Ping 周期：刷新空闲客户端的读超时（浏览器只自动回 Pong，从不主动 Ping）
 	ingestQueueSize        = 256              // 捕获→处理线程的队列深度，满时丢最旧保实时
@@ -515,6 +518,12 @@ func presetFromBitrate(bitrate int) capture.Format {
 // SetClientBitrate 设置指定客户端的码率，并发送 bitrate_changed 确认消息
 func (h *Hub) SetClientBitrate(conn *websocket.Conn, bitrate int) {
 	target := presetFromBitrate(bitrate)
+	// 不做上采样：采集端是 48kHz 时把它重采样到 96kHz，音质一点不涨，却让
+	// 重采样、带宽、浏览器解码三份开销同时翻倍——这正是回退引擎（局域网
+	// http 页面没有 AudioWorklet）最容易卡死的地方。
+	if src := h.webFormat.SampleRate; src > 0 && target.SampleRate > src {
+		target.SampleRate = src
+	}
 	h.clientFmtMu.Lock()
 	h.clientFormats[conn] = target
 	h.clientFmtMu.Unlock()

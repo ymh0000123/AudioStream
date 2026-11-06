@@ -117,7 +117,11 @@ let ws, audioCtx, gainNode, analyser, audioFormat, nextPlayTime = 0, connected =
 // 模型在每 10ms 包边界上的独立重采样杂音（细微电流声）。
 let workletNode = null, useWorklet = false, workletModuleReady = null, workletBufferedMs = 0, workletResyncMs = 0, shownResyncMs = 0, workletUnderruns = 0, workletTargetMs = 0;
 // 以下为无 AudioWorklet 时的回退路径参数（老式 BufferSource 逐包调度）。
+// 注意：AudioWorklet 只在安全上下文可用，局域网 http://192.168.x.x 打开的页面
+// 一定走这条回退路径——手机/平板上是常态，所以它必须够稳，不能只当兜底。
 const scheduledSources = new Set(), maxBufferSeconds = 2.0;
+// 回退路径的欠载计数：没有 worklet 时「断音」不能永远是 0，否则界面上看不出卡顿。
+let fallbackUnderruns = 0;
 // 播放目标缓冲(ms)：端到端固定延迟的最大头。局域网默认 120ms，可在「播放设置」里 60–500ms 实时调整。
 // 缓冲意外涨大（网络/标签页卡顿后积压）时：超出目标 400ms 由 worklet 直接跳回（resyncMs），
 // 400ms 以内按最高 4%/s 消化，延迟不再「涨上去就下不来」。
@@ -125,6 +129,9 @@ let targetBufferMs = Math.min(500, Math.max(60, Number(localStorage.getItem('aud
 const driftCorrectDeadbandSeconds = .02; // 缓冲深度偏离 target 20ms 内不修正
 const driftCorrectMaxRate = .01;         // 播放速率最多偏离 ±1%（音高变化不可闻）
 const driftCorrectGain = .05;            // 缓冲偏差(秒)→速率偏移的比例增益
+// 实际播放目标：回退路径没有 audio 线程的环形缓冲兜底，主线程每包都要
+// createBuffer + 逐帧解交织，抖动比 worklet 大得多，水位给足才不会被抽穿。
+function playbackTargetMs() { return useWorklet ? targetBufferMs : Math.max(240, targetBufferMs); }
 let receivedBytes = 0, connectedAt = 0, currentState = { playing:false, position:0, duration:0 }, seeking = false;
 const bars = Array.from({length:28}, () => { const b=document.createElement('i'); b.className='meter-bar'; $('meters').append(b); return b; });
 
@@ -364,7 +371,11 @@ async function connect() {
   try { await audioCtx.resume(); } catch (_) {}
   setConnection('connecting','正在连接'); setMessage('正在连接音频服务...'); $('connectButton').disabled=true;
   ws = new WebSocket(wsURL()); ws.binaryType='arraybuffer';
-  ws.onopen = () => { connected=true; connectedAt=Date.now(); receivedBytes=0; nextPlayTime=0; setConnection('connected','实时连接'); $('connectButton').disabled=false; $('connectButton').textContent='断开连接'; setControls(true); $('seek').disabled=currentState.duration<=0; setMessage('音频链路已建立'); command('get_state'); };
+  ws.onopen = () => { connected=true; connectedAt=Date.now(); receivedBytes=0; nextPlayTime=0; fallbackUnderruns=0; setConnection('connected','实时连接'); $('connectButton').disabled=false; $('connectButton').textContent='断开连接'; setControls(true); $('seek').disabled=currentState.duration<=0;
+    // 回退引擎不是「等价兜底」：AudioWorklet 只在安全上下文可用，局域网 http
+    // 打开的页面一定走它。这里明说，免得把引擎差异当成服务端卡顿去查。
+    setMessage(useWorklet ? '音频链路已建立' : '音频链路已建立 · 回退引擎（局域网 http 页面用不了 AudioWorklet，本机 localhost 更稳）');
+    command('get_state'); };
   ws.onmessage = event => { if (event.data instanceof ArrayBuffer) receivePCM(event.data); else { try { handleMessage(JSON.parse(event.data)); } catch (_) { setMessage('收到无法解析的服务消息', true); } } };
   ws.onerror = () => setMessage('无法连接到服务，请确认 AudioStream 正在运行。', true);
   ws.onclose = () => { if (connected) setMessage('连接已断开', true); resetConnection(); };
@@ -395,7 +406,8 @@ function feedSilence(ms) {
   const buffer=audioCtx.createBuffer(audioFormat.channels,frames,audioFormat.sample_rate);
   const source=audioCtx.createBufferSource(); source.buffer=buffer; source.connect(analyser);
   const now=audioCtx.currentTime;
-  if (nextPlayTime<now) nextPlayTime=now+0.03; // 与 worklet reprime 同节奏的短蓄水，避免大空洞
+  // 重新蓄水线：worklet 有环形缓冲兜底，30ms 够；逐包调度下 30ms 会刚出声就二次欠载。
+  if (nextPlayTime<now) nextPlayTime=now+(useWorklet?0.03:0.06);
   source.onended=()=>scheduledSources.delete(source); scheduledSources.add(source); source.start(nextPlayTime); nextPlayTime+=buffer.duration;
 }
 function receivePCM(data) {
@@ -417,9 +429,9 @@ function receivePCM(data) {
   for(let channel=0; channel<ch; channel++){ const channelData=buffer.getChannelData(channel); for(let frame=0;frame<frames;frame++){ const offset=(frame*ch+channel)*bytesPerSample; channelData[frame]=bytesPerSample===1 ? (view.getUint8(offset)-128)/128 : view.getInt16(offset,true)/32768; } }
   const source=audioCtx.createBufferSource(); source.buffer=buffer; source.connect(analyser); const now=audioCtx.currentTime;
   let rate = 1;
-  const targetSeconds = targetBufferMs/1000;
+  const targetSeconds = playbackTargetMs()/1000;
   if (nextPlayTime-now>maxBufferSeconds) { clearPlaybackQueue(); nextPlayTime=now+targetSeconds; }
-  else if (nextPlayTime<now) { nextPlayTime=now+targetSeconds; }
+  else if (nextPlayTime<now) { if (nextPlayTime>0) fallbackUnderruns++; nextPlayTime=now+targetSeconds; }
   else {
     const drift = (nextPlayTime-now) - targetSeconds;
     if (Math.abs(drift) > driftCorrectDeadbandSeconds) {
@@ -445,15 +457,17 @@ function updateStats() {
   const outMs = Math.round(((audioCtx.baseLatency || 0) + (audioCtx.outputLatency || 0)) * 1000);
   $('received').textContent = receivedBytes > 1048576 ? (receivedBytes / 1048576).toFixed(2) + ' MB' : (receivedBytes / 1024).toFixed(1) + ' KB';
   $('rate').textContent = (receivedBytes / elapsed / 1024).toFixed(0) + ' KB/s';
-  $('buffer').textContent = Math.round(buffered * 1000) + ' ms' + (workletTargetMs > targetBufferMs ? ' / 目标 ' + workletTargetMs : '');
-  $('underruns').textContent = workletUnderruns;
+  const activeTargetMs = useWorklet ? workletTargetMs : playbackTargetMs();
+  const activeUnderruns = useWorklet ? workletUnderruns : fallbackUnderruns;
+  $('buffer').textContent = Math.round(buffered * 1000) + ' ms' + (activeTargetMs > targetBufferMs ? ' / 目标 ' + activeTargetMs : '');
+  $('underruns').textContent = activeUnderruns;
   $('outlat').textContent = outMs + ' ms';
   // 每秒把浏览器侧指标回传：/stats 里能看到缓冲水位/欠载/目标/引擎。
   // 「服务端指标全绿但听感卡」时，这是唯一能定位的证据。
   if (connected && ws && ws.readyState === 1 && now - statsSentAt > 1000) {
     statsSentAt = now;
     try {
-      ws.send(JSON.stringify({ type: 'client_stats', buffered_ms: Math.round(buffered * 1000), target_ms: workletTargetMs, underruns: workletUnderruns, resync_ms: Math.round(workletResyncMs), output_ms: outMs, engine: useWorklet ? 'worklet' : 'fallback' }));
+      ws.send(JSON.stringify({ type: 'client_stats', buffered_ms: Math.round(buffered * 1000), target_ms: activeTargetMs, underruns: activeUnderruns, resync_ms: Math.round(workletResyncMs), output_ms: outMs, engine: useWorklet ? 'worklet' : 'fallback' }));
     } catch (_) {}
   }
 }

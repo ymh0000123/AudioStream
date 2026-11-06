@@ -78,7 +78,7 @@ Functions in `wasapi.go` **must** call `runtime.LockOSThread()` before `ole.CoIn
 
 ### WebSocket protocol
 1. Server sends JSON format: `{"type":"format","sample_rate":...,"channels":...,"bits_per_sample":16}`
-2. Server sends binary 16-bit PCM frames (accumulated to ~50ms per message)
+2. Server sends binary 16-bit PCM frames (one capture block ≈10ms per message, shipped immediately — no fixed-size packetization wait)
 3. Server pushes media state JSON (500ms poll): `{"type":"state","playing":...,"muted":...}` — `muted` 为默认渲染端点静音状态
 4. Server pushes silence notification: `{"type":"silence_skipped","ms":N}` — 静音门控丢弃静音时按约 500ms 分块推送；客户端向播放缓冲注入等量静音保持时间线连续（见 `internal/webplayer/player.html` 的 `feedSilence`）
 5. Client text commands: `{"type":"command","action":"play_pause|previous|next|seek_to|set_volume|get_state|set_bitrate|set_mute",...}`；`set_mute` 携带 `"mute":true|false`，静音电脑扬声器（loopback 采集在端点静音之前，串流不受影响，见 `internal/webplayer/endpointmute.go`）
@@ -110,9 +110,9 @@ Banner / QR code / update notice / device list go through `fmt.Print*` to stdout
 
 `internal/webplayer/latency.go` instruments the server-side pipeline. Every 2s window it aggregates avg/max per stage and prints one line when the `latency` category is on; the same snapshot is served as the `latency` field of `GET /stats`.
 
-Stages, in pipeline order: `capture_block` (audio duration of one `Read` block — the inherent device-buffer cost) → `ingest_queue` (capture → process goroutine) → `convert` (silence check + 32→16 bit + append) → `packetize` (waiting to fill a 20ms packet) → `client_queue` → `socket_write`. `total` is measured end to end per packet (device → `WriteMessage` returned) via a timestamp carried in `ingestItem.at` → `Hub.accumOriginNano` → `audioFrame.originNano`, so it is not the sum of the stage averages. `ingest_dropped` / `client_dropped` count packets dropped by the drop-oldest backpressure.
+Stages, in pipeline order: `capture_block` (audio duration of one `Read` block — the inherent device-buffer cost) → `ingest_queue` (capture → process goroutine) → `convert` (silence check + 32→16 bit + append) → `packetize` (block → send-packet handoff; ≈0 since each capture block is shipped whole — WASAPI block length is not exactly 10ms, and accumulating to a fixed packet size used to add ~10ms of waiting per packet) → `client_queue` → `socket_write`. `total` is measured end to end per packet (device → `WriteMessage` returned) via a timestamp carried in `ingestItem.at` → `Hub.accumOriginNano` → `audioFrame.originNano`, so it is not the sum of the stage averages. `ingest_dropped` / `client_dropped` count packets dropped by the drop-oldest backpressure.
 
-Browser-side playback buffering is **not** included — that is the page's 「缓冲」 readout (`nextPlayTime - audioCtx.currentTime`).
+Browser-side playback buffering is **not** included — that is the page's 「缓冲」 readout (worklet ring-buffer depth; target = BUF slider, default 120ms). The page also shows 「输出延迟」 (`AudioContext.baseLatency + outputLatency`, device-dependent, typically 40–60ms on Windows) — not reducible from JS. Backlog handling: the worklet skips back to target when buffered exceeds target+400ms (`resyncMs`), digests smaller excess at ≤4%/s, so latency recovers in seconds after a stall instead of tens of seconds.
 
 ## Git Workflow
 - No git repository detected. The project is a standalone working directory.

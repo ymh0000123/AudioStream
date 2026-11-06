@@ -72,7 +72,7 @@ type LatencySnapshot struct {
 	ReadInterval  StageSummary `json:"read_interval"`  // 相邻两次捕获提交的间隔（抖动观察，仅统计非静音包）
 	IngestQueue   StageSummary `json:"ingest_queue"`   // 捕获线程 → 处理线程的排队等待
 	Convert       StageSummary `json:"convert"`        // 静音检测 + 位深转换 + 入累积缓冲
-	Packetize     StageSummary `json:"packetize"`      // 攒够一个 10ms 包的等待
+	Packetize     StageSummary `json:"packetize"`      // 攒包等待（按捕获块整块即发后 ≈0，保留用于验证）
 	ClientQueue   StageSummary `json:"client_queue"`   // 客户端发送队列排队
 	SocketWrite   StageSummary `json:"socket_write"`   // WebSocket WriteMessage 耗时
 	Total         StageSummary `json:"total"`          // 服务端内部总延迟

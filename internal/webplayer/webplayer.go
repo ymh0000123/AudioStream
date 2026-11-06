@@ -26,11 +26,11 @@ import (
 var pageContent embed.FS
 
 const (
-	audioPacketMilliseconds = 10
-	clientAudioQueueSize    = 64 // 客户端发送队列：640ms 抖动吸收（网络抖动时丢最旧保实时，抖动越大越不易「跳过」）
-	clientControlQueueSize  = 8
-	clientWriteTimeout      = 2 * time.Second
-	ingestQueueSize         = 256 // 捕获→处理线程的队列深度，满时丢最旧保实时
+	clientAudioQueueSize   = 64 // 客户端发送队列：640ms 抖动吸收（网络抖动时丢最旧保实时，抖动越大越不易「跳过」）
+	clientControlQueueSize = 8
+	clientWriteTimeout     = 2 * time.Second
+	clientPingInterval     = 60 * time.Second // 服务端 Ping 周期：刷新空闲客户端的读超时（浏览器只自动回 Pong，从不主动 Ping）
+	ingestQueueSize        = 256              // 捕获→处理线程的队列深度，满时丢最旧保实时
 )
 
 type outboundMessage struct {
@@ -256,56 +256,32 @@ func (h *Hub) broadcast(data []byte, submitAt int64) {
 		data = h.convert32bitTo16bit(data)
 	}
 
-	// 固定按 10ms 分包：与 WASAPI 共享模式 10ms 周期对齐，每块到达即发送，消除分包等待。
+	// 每个捕获块凑齐即整块发出，不再按固定 10ms 包长攒包：WASAPI 的实际块长
+	// 并非精确 10ms（实测 ~9.9ms），按固定包长攒包时几乎每个包都要再等下一个
+	// 采集块才能凑满，白白多出 ~10ms 固定延迟。浏览器端是环形缓冲连续播放，
+	// 包长可变没有影响；累积缓冲保留用于 Flush 路径与字节拼接。
 	h.accMu.Lock()
-	readyNano := time.Now().UnixNano()
 	if len(h.accumBuf) == 0 || h.accumReadyNano == 0 {
-		h.accumReadyNano = readyNano
+		h.accumReadyNano = time.Now().UnixNano()
 		h.accumOriginNano = originNano
 	}
 	h.accumBuf = append(h.accumBuf, data...)
-	accLen := len(h.accumBuf)
-	targetSize := audioPacketSize(h.webFormat)
-	h.lat.convert.observe(time.Since(convStart))
-	if targetSize <= 0 || accLen < targetSize {
-		h.accMu.Unlock()
-		return
-	}
-
-	packetCount := accLen / targetSize
-	packets := make([][]byte, packetCount)
-	for i := range packets {
-		packets[i] = make([]byte, targetSize)
-		copy(packets[i], h.accumBuf[i*targetSize:(i+1)*targetSize])
-	}
-	remaining := accLen - packetCount*targetSize
-	copy(h.accumBuf[:remaining], h.accumBuf[packetCount*targetSize:])
-	h.accumBuf = h.accumBuf[:remaining]
-	firstOrigin := h.accumOriginNano
+	packet := make([]byte, len(h.accumBuf))
+	copy(packet, h.accumBuf)
+	packetOrigin := h.accumOriginNano
 	holdSince := h.accumReadyNano
-	packetDur := int64(blockDuration(targetSize, h.webFormat))
-	if remaining > 0 {
-		// 剩余字节几乎总来自本次提交：可发送时刻取当前，起点按已发出的包时长顺延。
-		h.accumReadyNano = readyNano
-		h.accumOriginNano = firstOrigin + int64(packetCount)*packetDur
-	} else {
-		h.accumReadyNano = 0
-		h.accumOriginNano = 0
-	}
+	h.accumBuf = h.accumBuf[:0]
+	h.accumReadyNano = 0
+	h.accumOriginNano = 0
+	h.lat.convert.observe(time.Since(convStart))
 	h.accMu.Unlock()
 
-	// 分包等待：首个包的字节从可发送到真正凑够一包所等的时间。
+	// 攒包等待：块内字节从就绪到拷入发送包的耗时（整块即发后应 ≈0，保留用于验证）。
 	if holdSince > 0 {
 		h.lat.packetize.observe(time.Since(time.Unix(0, holdSince)))
 	}
 
-	for i, packet := range packets {
-		h.broadcastPCM(packet, firstOrigin+int64(i)*packetDur)
-	}
-}
-
-func audioPacketSize(format capture.Format) int {
-	return format.SampleRate * format.BytesPerFrame() * audioPacketMilliseconds / 1000
+	h.broadcastPCM(packet, packetOrigin)
 }
 
 func (h *Hub) snapshotClients() []*clientConnection {
@@ -416,6 +392,29 @@ func (h *Hub) clientWriter(client *clientConnection) {
 			log.Printf("[WebPlayer] WebSocket 发送失败: %v", err)
 			h.removeClient(client.conn)
 			return
+		}
+	}
+}
+
+// pingLoop 周期性发送 WebSocket Ping，让空闲的浏览器客户端不被读超时踢掉。
+// 读超时只靠入站帧刷新，而浏览器从不主动发 Ping（只自动回 Pong），用户不点
+// 控件时连接 5 分钟后就会被硬关；服务端主动 Ping 后，自动 Pong 会经由
+// PongHandler 持续刷新读超时。WriteControl 允许与数据帧并发写入。
+func (h *Hub) pingLoop(client *clientConnection) {
+	ticker := time.NewTicker(clientPingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-h.ctx.Done():
+			return
+		case <-client.done:
+			return
+		case <-ticker.C:
+			if err := client.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(clientWriteTimeout)); err != nil {
+				logx.Debugf("webplayer", "WebPlayer: 客户端 %p Ping 失败，断开连接", client.conn)
+				h.removeClient(client.conn)
+				return
+			}
 		}
 	}
 }
@@ -729,6 +728,7 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	count := len(h.clients)
 	h.mu.Unlock()
 	go h.clientWriter(client)
+	go h.pingLoop(client)
 
 	log.Printf("[WebPlayer] 🖥️  Web 客户端已连接 (当前共 %d 个)", count)
 

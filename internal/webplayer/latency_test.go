@@ -33,8 +33,9 @@ func TestStageStatDrainReportsAvgAndMax(t *testing.T) {
 
 func TestBlockDurationMatchesPacketSize(t *testing.T) {
 	format := capture.Format{SampleRate: 48000, Channels: 2, BitsPerSample: 16}
-	if got, want := blockDuration(audioPacketSize(format), format), audioPacketMilliseconds*time.Millisecond; got != want {
-		t.Fatalf("blockDuration(一个包) = %v, want %v", got, want)
+	// 48000Hz × 4 bytes/frame → 1920 字节正好是 10ms 音频。
+	if got, want := blockDuration(1920, format), 10*time.Millisecond; got != want {
+		t.Fatalf("blockDuration(1920) = %v, want %v", got, want)
 	}
 	if got := blockDuration(0, format); got != 0 {
 		t.Fatalf("blockDuration(0) = %v, want 0", got)
@@ -93,8 +94,8 @@ func TestBroadcastCarriesOriginToClientQueue(t *testing.T) {
 	var conn *websocket.Conn // broadcastPCM 只用 conn 查格式，nil 键可用于测试
 	hub.clients[conn] = client
 
-	// 正好一个 10ms 包，且幅度高于静音阈值。
-	packetSize := audioPacketSize(format)
+	// 一个采集块大小（48k/2ch/16bit 的 10ms = 1920 字节），幅度高于静音阈值。
+	packetSize := 1920
 	data := make([]byte, packetSize)
 	for i := 0; i+1 < len(data); i += 2 {
 		data[i+1] = 0x20 // int16 ≈ 8192，远高于静音阈值
@@ -110,8 +111,8 @@ func TestBroadcastCarriesOriginToClientQueue(t *testing.T) {
 		t.Fatal("broadcast 未向客户端队列投递音频包")
 	}
 
-	// 首个采样离开声卡 ≈ 提交时刻 - 一个包的时长。
-	wantOrigin := submitAt - int64(audioPacketMilliseconds*time.Millisecond)
+	// 首个采样离开声卡 ≈ 提交时刻 - 该块音频时长（1920 字节 = 10ms）。
+	wantOrigin := submitAt - int64(10*time.Millisecond)
 	if diff := frame.originNano - wantOrigin; diff < -int64(time.Millisecond) || diff > int64(time.Millisecond) {
 		t.Fatalf("originNano 偏差 %v, 期望在 ±1ms 内", time.Duration(diff))
 	}
@@ -150,12 +151,12 @@ func TestBroadcastKeepsSilentPacketWithoutMarkingAudioActive(t *testing.T) {
 	var conn *websocket.Conn
 	hub.clients[conn] = client
 
-	hub.broadcast(make([]byte, audioPacketSize(format)), time.Now().UnixNano())
+	hub.broadcast(make([]byte, 1920), time.Now().UnixNano())
 
 	select {
 	case frame := <-client.audio:
-		if len(frame.data) != audioPacketSize(format) {
-			t.Fatalf("静音包长度 = %d, want %d", len(frame.data), audioPacketSize(format))
+		if len(frame.data) != 1920 {
+			t.Fatalf("静音包长度 = %d, want %d", len(frame.data), 1920)
 		}
 	default:
 		t.Fatal("通过上游滞回窗口的静音包不应被 WebPlayer 二次丢弃")

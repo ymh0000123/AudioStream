@@ -3,8 +3,6 @@ package webplayer
 import (
 	"math"
 	"testing"
-
-	"audiostream/internal/capture"
 )
 
 func TestPresetFromBitrateKeepsStereo(t *testing.T) {
@@ -56,14 +54,6 @@ func TestResamplerPreservesFrameCount(t *testing.T) {
 	got = len(up.process(frames(0, 1, 2, 3))) / 2
 	if got < 5 || got > 7 {
 		t.Fatalf("up 32k→48k frames = %d, want ~6", got)
-	}
-}
-
-func TestAudioPacketSizeIsTenMilliseconds(t *testing.T) {
-	format := capture.Format{SampleRate: 48000, Channels: 2, BitsPerSample: 16}
-	// 48000 * 4 bytes/frame * 10ms / 1000 = 1920
-	if got, want := audioPacketSize(format), 1920; got != want {
-		t.Fatalf("audioPacketSize() = %d, want %d", got, want)
 	}
 }
 

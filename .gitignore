@@ -32,3 +32,6 @@ cmd/server/icon.res
 cmd/server/rsrc_windows_amd64.syso
 .codewhale/
 .mimosa/
+
+# WorkBuddy 工作区数据（记忆/会话）
+.workbuddy/

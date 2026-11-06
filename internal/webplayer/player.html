@@ -248,7 +248,11 @@ class RingPlayer extends AudioWorkletProcessor {
           // 8s 内再次欠载 = 当前链路抖动大于设定水位，附加水位 +20ms（上限 200ms）。
           // 一次孤立的停顿不动水位，避免偶尔一次抖动就永久抬高延迟。
           if (this.lastUnderrunAt >= 0 && currentTime - this.lastUnderrunAt < 8) {
-            const grown = Math.min(200, this.autoTargetMs + 20);
+            // 第一次「反复」直接给足 60ms 余量：按 20ms 一级往上爬时，链路抖动
+            // 明显大于设定水位的情况（实测本地回环也有 90ms 停顿）要连掉好几次
+            // 才稳得住，听感就是开场连续断音。之后每次 +20ms 细调。
+            const step = this.autoTargetMs === 0 ? 60 : 20;
+            const grown = Math.min(200, this.autoTargetMs + step);
             if (grown !== this.autoTargetMs) { this.autoTargetMs = grown; this.applyTarget(); }
           }
           this.lastUnderrunAt = currentTime;
@@ -339,7 +343,7 @@ function setupWorkletNode() {
       processorOptions: {
         channels: audioFormat.channels, inputRate: audioFormat.sample_rate,
         targetMs: targetBufferMs, maxMs: maxBufferSeconds*1000,
-        reprimeMs: 60, // 欠载恢复只需 60ms 蓄水，缩短「跳过」间隙
+        reprimeMs: 90, // 欠载恢复的蓄水线：60ms 在抖动 90ms 的链路上会刚出声就二次欠载，听感是连续「断」
         deadbandMs: driftCorrectDeadbandSeconds*1000, maxRate: 0.04, gain: driftCorrectGain, // 积压消化上限 4%
         refillRate: 0.05,
         resyncMs: 400, // 缓冲超出目标 400ms 直接跳回（卡顿后延迟不再居高不下）
@@ -429,7 +433,32 @@ function receivePCM(data) {
 let statsAt = 0, meterW = 0, meterH = 0, meterSamples = null;
 // 读数按 5Hz 更新：音频包约 100 包/秒，若每包都写 DOM，主线程持续做样式重算，
 // WebSocket 消息就会排在渲染之后，音频线程的环形缓冲被抽干——听感正是「莫名其妙的卡顿」。
-function updateStats() { const now = performance.now(); if (now - statsAt < 200) return; statsAt = now; if (workletResyncMs > shownResyncMs) { shownResyncMs = workletResyncMs; setMessage('检测到卡顿，已跳过 ' + shownResyncMs + 'ms 积压恢复低延迟'); } const elapsed=Math.max((Date.now()-connectedAt)/1000,.1), buffered=(useWorklet && workletNode) ? workletBufferedMs/1000 : Math.max(0,nextPlayTime-audioCtx.currentTime); $('received').textContent=receivedBytes>1048576 ? (receivedBytes/1048576).toFixed(2)+' MB' : (receivedBytes/1024).toFixed(1)+' KB'; $('rate').textContent=(receivedBytes/elapsed/1024).toFixed(0)+' KB/s'; $('buffer').textContent=Math.round(buffered*1000)+' ms'+(workletTargetMs > targetBufferMs ? ' / 目标 '+workletTargetMs : ''); $('underruns').textContent=workletUnderruns; if (audioCtx) $('outlat').textContent=Math.round(((audioCtx.baseLatency||0)+(audioCtx.outputLatency||0))*1000)+' ms'; }
+let statsSentAt = 0;
+function updateStats() {
+  const now = performance.now();
+  if (now - statsAt < 200) return;
+  statsAt = now;
+  if (!audioCtx) return;
+  if (workletResyncMs > shownResyncMs) { shownResyncMs = workletResyncMs; setMessage('检测到卡顿，已跳过 ' + shownResyncMs + 'ms 积压恢复低延迟'); }
+  const elapsed = Math.max((Date.now() - connectedAt) / 1000, .1);
+  const buffered = (useWorklet && workletNode) ? workletBufferedMs / 1000 : Math.max(0, nextPlayTime - audioCtx.currentTime);
+  const outMs = Math.round(((audioCtx.baseLatency || 0) + (audioCtx.outputLatency || 0)) * 1000);
+  $('received').textContent = receivedBytes > 1048576 ? (receivedBytes / 1048576).toFixed(2) + ' MB' : (receivedBytes / 1024).toFixed(1) + ' KB';
+  $('rate').textContent = (receivedBytes / elapsed / 1024).toFixed(0) + ' KB/s';
+  $('buffer').textContent = Math.round(buffered * 1000) + ' ms' + (workletTargetMs > targetBufferMs ? ' / 目标 ' + workletTargetMs : '');
+  $('underruns').textContent = workletUnderruns;
+  $('outlat').textContent = outMs + ' ms';
+  // 每秒把浏览器侧指标回传：/stats 里能看到缓冲水位/欠载/目标/引擎。
+  // 「服务端指标全绿但听感卡」时，这是唯一能定位的证据。
+  if (connected && ws && ws.readyState === 1 && now - statsSentAt > 1000) {
+    statsSentAt = now;
+    try {
+      ws.send(JSON.stringify({ type: 'client_stats', buffered_ms: Math.round(buffered * 1000), target_ms: workletTargetMs, underruns: workletUnderruns, resync_ms: Math.round(workletResyncMs), output_ms: outMs, engine: useWorklet ? 'worklet' : 'fallback' }));
+    } catch (_) {}
+  }
+}
+// 定时刷新读数：静音门控期间没有音频包，只靠 receivePCM 驱动会让界面数字冻住。
+setInterval(updateStats, 500);
 function drawMeters() { requestAnimationFrame(drawMeters); if (!analyser || !connected) return bars.forEach(b=>b.style.height='3px'); const canvas=$('waveform'); const width=Math.round(canvas.clientWidth*devicePixelRatio), height=Math.round(canvas.clientHeight*devicePixelRatio); // 只在尺寸变化时重设位图：给 canvas.width 赋值会重建整个位图并强制同步布局，每帧一次等于 60 次/秒重排
   if (width !== meterW || height !== meterH) { canvas.width = width; canvas.height = height; meterW = width; meterH = height; } if (!meterSamples || meterSamples.length !== analyser.frequencyBinCount) meterSamples = new Uint8Array(analyser.frequencyBinCount); const samples=meterSamples; analyser.getByteFrequencyData(samples); const ctx=canvas.getContext('2d'); ctx.clearRect(0,0,width,height); ctx.fillStyle='#42d3a2'; const step=width/48; for(let i=0;i<48;i++){ const value=samples[Math.floor(i*samples.length/48)]/255, h=Math.max(4,value*height*.9); ctx.fillRect(i*step,(height-h)/2,Math.max(2,step-2),h); } bars.forEach((bar,i)=>{ const value=samples[Math.floor(i*samples.length/bars.length)]/255; bar.style.height=(3+value*47)+'px'; bar.style.background=value>.7?'#f7b955':'#42d3a2'; }); }
 

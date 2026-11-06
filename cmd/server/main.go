@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -46,6 +47,46 @@ var (
 // 不依赖客户端是否支持静音注入；更长的真实停顿才丢弃并通知客户端注入补齐。
 // 声音恢复时立即恢复发送，避免弱音段落被切断导致浏览器缓冲耗尽、听感「跳过」。
 const silenceDiscardAfter = 50
+
+// streamTimeline 维护「已经送给浏览器的时间轴」走到了哪里。
+// 浏览器按真实时间消耗播放缓冲，所以服务端每发出一块音频就要把时间轴推进块时长；
+// 而没有音频可发的时刻（引擎空闲、静音被门控丢弃）必须按经过的时间补静音，
+// 否则客户端的时间轴落后于真实时间，缓冲被抽干 → 可听的断音。
+// 由捕获循环与看门狗 goroutine 并发访问，用互斥锁保护（都是低频调用）。
+type streamTimeline struct {
+	mu          sync.Mutex
+	filledUntil time.Time
+}
+
+// gap 返回时间轴落后 now 的毫秒数，并把时间轴推进到 now（最多补 maxMs）。
+func (t *streamTimeline) gap(now time.Time, maxMs int64) int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.filledUntil.IsZero() {
+		t.filledUntil = now
+		return 0
+	}
+	ms := now.Sub(t.filledUntil).Milliseconds()
+	if ms <= 0 {
+		return 0
+	}
+	if ms > maxMs {
+		ms = maxMs
+	}
+	t.filledUntil = t.filledUntil.Add(time.Duration(ms) * time.Millisecond)
+	return ms
+}
+
+// advance 在真实音频块入队后推进时间轴，锚定在该块之后的块时长处。
+func (t *streamTimeline) advance(now time.Time, dur time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	base := now
+	if t.filledUntil.After(base) {
+		base = t.filledUntil
+	}
+	t.filledUntil = base.Add(dur)
+}
 
 // dbfs 把线性峰值格式化为 dBFS 字符串，用于静音段诊断。
 func dbfs(peak float64) string {
@@ -246,22 +287,41 @@ func main() {
 		discardedSilentCount := 0
 		silentRuns := 0 // 连续静音块计数（滞回）
 		wasSilent := true
-		// 丢弃中的静音按 100ms 一块实时通知客户端（silence_skipped），
-		// 浏览器向播放缓冲注入等量静音：时间线连续、缓冲不塌陷，
-		// 静音结束音频无缝衔接，不再触发欠载重蓄水（可听「跳过」的来源）。
-		// 分块必须明显小于浏览器缓冲（默认 120ms）：按 500ms 一块时，静音一开始
-		// 浏览器要空等 500ms 才收到第一批注入，缓冲先被抽干（欠载重蓄水、听感「断
-		// 一下」）；随后又一次性塞进 500ms 静音，缓冲涨到 620ms，恢复播放时被积压
-		// 回同步硬切回目标水位，切点正好落在音乐起始处。
-		notifyChunkFrames := int64(audioFormat.SampleRate) / 10
-		var pendingSilentFrames int64
-		notifySilence := func() {
-			if pendingSilentFrames == 0 || webHub == nil || audioFormat.SampleRate <= 0 {
-				return
+		// 客户端时间线：浏览器按真实时间消耗播放缓冲，服务端必须让「送出去的
+		// 时间」与真实时间同步。否则任何「这一瞬间没有音频块」的情况——系统不出声
+		// 时 WASAPI 直接返回 0 字节（一个包都不产生）、静音门控丢掉静音块——都会
+		// 让浏览器缓冲往下掉，掉穿就是一次可听的断音（听感「刚开始播放就断一下」，
+		// 界面「断音」计数上涨）。
+		// 之前只在丢弃静音时按 100ms 补通知，且引擎空闲的空档既不补时间也不通知，
+		// 这两种情况现在由同一条时间轴覆盖：谁没发音频，就按经过的时间补静音。
+		tl := &streamTimeline{filledUntil: time.Now()}
+		fillTimeline := func(now time.Time) {
+			if ms := tl.gap(now, 5000); ms > 0 && webHub != nil {
+				webHub.NotifySilenceSkipped(ms)
 			}
-			webHub.NotifySilenceSkipped(pendingSilentFrames * 1000 / int64(audioFormat.SampleRate))
-			pendingSilentFrames = 0
 		}
+		// 最近一次成功读到音频块的时刻。看门狗只在「明显没数据」时才接管：
+		// 链路抖动（几十毫秒的停顿）交给浏览器缓冲自己吸收，抢着补静音反而会把
+		// 迟到的音频挤掉、缓冲被推高一截再慢慢回落。
+		var lastReadNano atomic.Int64
+		lastReadNano.Store(time.Now().UnixNano())
+		const idleFillAfter = 80 * time.Millisecond
+		// 看门狗：引擎空闲（系统不出声时 WASAPI 一个包都不产生）时按 20ms 补静音，
+		// 让浏览器的时间线继续走；正常出流时几乎不触发。
+		go func() {
+			t := time.NewTicker(20 * time.Millisecond)
+			defer t.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case now := <-t.C:
+					if now.Sub(time.Unix(0, lastReadNano.Load())) >= idleFillAfter {
+						fillTimeline(now)
+					}
+				}
+			}
+		}()
 		// 诊断计量：心跳窗口峰值电平 + 静音段（段内/前块/后块峰值），
 		// 用于区分「真数字静音」与「低于阈值的弱音内容」。
 		// 静音段日志只在段内发生过丢弃时输出，避免频繁短静音段刷屏。
@@ -299,6 +359,13 @@ func main() {
 
 			readCount++
 
+			// 先把「上一包到现在」的空档按静音补出去（控制消息先于音频入队，
+			// 浏览器先注入静音、再播这块音频，时间线不会乱序）。
+			now := time.Now()
+			lastReadNano.Store(now.UnixNano())
+			fillTimeline(now)
+			blockDur := time.Duration(int64(n)/int64(audioFormat.BytesPerFrame())) * time.Second / time.Duration(audioFormat.SampleRate)
+
 			peak := silence.Peak(buf[:n], audioFormat.BitsPerSample)
 			if peak > windowPeak {
 				windowPeak = peak
@@ -317,15 +384,15 @@ func main() {
 					discardedSilentCount++
 					runDiscarded = true
 					flushOnSilence()
-					pendingSilentFrames += int64(n) / int64(audioFormat.BytesPerFrame())
-					if pendingSilentFrames >= notifyChunkFrames {
-						notifySilence()
-					}
+					// 这块不发给浏览器：它覆盖的那段时间由「下一块进来时的空档填充」
+					// 补成静音（不推进时间线，下一块调用 fillTimeline 时就把这段算进去，
+					// 粒度等于一个捕获块，约 10ms）。
 				} else {
 					// 滞回窗口内：照常交给处理线程，避免切断即将恢复的音频
 					if webHub != nil {
 						webHub.Submit(buf[:n])
 					}
+					tl.advance(now, blockDur)
 					sentBytes += int64(n)
 					packets++
 				}
@@ -342,14 +409,12 @@ func main() {
 				runDiscarded = false
 				lastLoudPeak = peak
 				wasSilent = false
-				// 先把静音尾巴通知出去，再提交恢复的音频包：控制消息先于音频入队，
-				// 保证浏览器先注入静音、后播恢复的音频，时间线不乱序。
-				notifySilence()
 				// 交给处理线程做转换与广播（Submit 内部拷贝到池化 buffer，非阻塞）。
 				// 捕获线程只保留 Read + 静音检测 + 入队，避免转换 CPU/GC 拖慢 WASAPI 读取。
 				if webHub != nil {
 					webHub.Submit(buf[:n])
 				}
+				tl.advance(now, blockDur)
 				sentBytes += int64(n)
 				packets++
 			}

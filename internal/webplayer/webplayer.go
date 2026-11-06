@@ -62,6 +62,23 @@ type clientConnection struct {
 	// resampler 为该客户端专属、有状态的抗混叠重采样器（懒创建，码率变化时重建）。
 	// 仅由处理线程（processLoop→broadcast→broadcastPCM）访问，无需加锁。
 	resampler *resampler
+	// 浏览器端自报指标（playback.html 每秒上报一次）：播放缓冲水位、欠载次数、
+	// 自适应目标、播放引擎。这些都是浏览器专属状态，服务端看不到——出现
+	// 「听起来卡但服务端指标全绿」时，这里就是唯一能定位的证据。
+	statsMu      sync.Mutex
+	stats        ClientStats
+	statsUpdated time.Time
+}
+
+// ClientStats 是浏览器上报的播放侧指标。
+type ClientStats struct {
+	BufferedMs int    `json:"buffered_ms"` // 环形缓冲当前水位
+	TargetMs   int    `json:"target_ms"`   // 当前目标水位（含自适应附加）
+	Underruns  int    `json:"underruns"`   // 启动以来缓冲被抽干的次数
+	ResyncMs   int    `json:"resync_ms"`   // 累计因积压回同步丢弃的毫秒数
+	OutputMs   int    `json:"output_ms"`   // 设备输出延迟（baseLatency+outputLatency）
+	Engine     string `json:"engine"`      // AudioWorklet / fallback
+	AgeMs      int    `json:"age_ms"`      // 距上次上报的时间
 }
 
 // Hub 管理 WebSocket 连接并将音频数据广播给所有连接的浏览器
@@ -695,6 +712,32 @@ func (h *Hub) ClientCount() int {
 	return len(h.clients)
 }
 
+// ClientStatsSnapshot 汇总所有客户端上报的播放侧指标，附上距上次上报的时长。
+// 只读快照，供 /stats 使用；从不阻塞广播路径。
+func (h *Hub) ClientStatsSnapshot() []ClientStats {
+	h.mu.RLock()
+	clients := make([]*clientConnection, 0, len(h.clients))
+	for _, c := range h.clients {
+		clients = append(clients, c)
+	}
+	h.mu.RUnlock()
+
+	now := time.Now()
+	out := make([]ClientStats, 0, len(clients))
+	for _, c := range clients {
+		c.statsMu.Lock()
+		s := c.stats
+		if !c.statsUpdated.IsZero() {
+			s.AgeMs = int(now.Sub(c.statsUpdated).Milliseconds())
+		} else {
+			s.AgeMs = -1 // 还没上报过
+		}
+		c.statsMu.Unlock()
+		out = append(out, s)
+	}
+	return out
+}
+
 // HandleWS 处理 WebSocket 连接升级
 func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := h.upgrader.Upgrade(w, r, nil)
@@ -763,6 +806,13 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if msgType == websocket.TextMessage {
+			if stats, ok := parseClientStats(msg); ok {
+				client.statsMu.Lock()
+				client.stats = stats
+				client.statsUpdated = time.Now()
+				client.statsMu.Unlock()
+				continue
+			}
 			if cmd := ParseCommand(msg); cmd != nil {
 				logx.Debugf("webplayer", "WebPlayer: 收到命令 action=%s, position=%d, volume=%d, bitrate=%d", cmd.Action, cmd.Position, cmd.Volume, cmd.Bitrate)
 				if cmd.Action == "set_bitrate" {
@@ -845,6 +895,28 @@ func (h *Hub) HandleIcon(w http.ResponseWriter, r *http.Request) {
 	w.Write(data)
 }
 
+// parseClientStats 解析浏览器上报的播放侧指标（type=client_stats）。
+// 与命令帧共用文本通道，靠 type 区分：解析失败或 type 不符时返回 ok=false，
+// 交回原有命令解析流程。
+func parseClientStats(msg []byte) (ClientStats, bool) {
+	var m struct {
+		Type       string `json:"type"`
+		BufferedMs int    `json:"buffered_ms"`
+		TargetMs   int    `json:"target_ms"`
+		Underruns  int    `json:"underruns"`
+		ResyncMs   int    `json:"resync_ms"`
+		OutputMs   int    `json:"output_ms"`
+		Engine     string `json:"engine"`
+	}
+	if err := json.Unmarshal(msg, &m); err != nil || m.Type != "client_stats" {
+		return ClientStats{}, false
+	}
+	return ClientStats{
+		BufferedMs: m.BufferedMs, TargetMs: m.TargetMs, Underruns: m.Underruns,
+		ResyncMs: m.ResyncMs, OutputMs: m.OutputMs, Engine: m.Engine,
+	}, true
+}
+
 // HandleStats 返回连接统计信息（JSON），latency 为最近一个窗口的内部延迟快照
 func (h *Hub) HandleStats(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -852,10 +924,12 @@ func (h *Hub) HandleStats(w http.ResponseWriter, r *http.Request) {
 		Clients int             `json:"clients"`
 		Format  string          `json:"format"`
 		Latency LatencySnapshot `json:"latency"`
+		Browser []ClientStats   `json:"browser,omitempty"` // 每个客户端自报的播放侧指标
 	}{
 		Clients: h.ClientCount(),
 		Format:  h.webFormat.String(),
 		Latency: h.Latency(),
+		Browser: h.ClientStatsSnapshot(),
 	}
 	if err := json.NewEncoder(w).Encode(payload); err != nil {
 		logx.Debugf("webplayer", "WebPlayer: /stats 编码失败: %v", err)

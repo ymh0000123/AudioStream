@@ -5,55 +5,62 @@ package capture
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os/exec"
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"audiostream/internal/logx"
 )
 
 // ffmpegCapture 使用 FFmpeg 子进程捕获系统音频
 type ffmpegCapture struct {
+	ctx      context.Context
 	cmd      *exec.Cmd
-	stdout   io.ReadCloser
-	stderr   bytes.Buffer
+	stdout   *io.PipeReader
+	stopRead func() bool
 	format   Format
 	devName  string
 	started  bool
 	closed   bool
-	readBuf  []byte
-	readPos  int
-	readSize int
 	mu       sync.Mutex
 	doneCh   chan struct{}
 }
 
 // ListFFmpegDevices 列出 FFmpeg 可用的音频输入设备
 func ListFFmpegDevices() ([]string, error) {
+	return listFFmpegDevices(context.Background())
+}
+
+func listFFmpegDevices(ctx context.Context) ([]string, error) {
 	// 尝试多种 FFmpeg 输入格式找到可用的音频设备
 	var devices []string
 
 	// 1. 尝试 DirectShow (Windows)
-	devs, err := listDShowDevices()
+	devs, err := listDShowDevices(ctx)
 	if err == nil && len(devs) > 0 {
 		devices = append(devices, devs...)
 	}
 
 	// 2. 尝试 WASAPI (Windows)
-	devs, err = listWASAPIDevices()
+	devs, err = listWASAPIDevices(ctx)
 	if err == nil && len(devs) > 0 {
 		devices = append(devices, devs...)
 	}
 
 	// 3. 尝试 PulseAudio (Linux)
-	devs, err = listPulseDevices()
+	devs, err = listPulseDevices(ctx)
 	if err == nil && len(devs) > 0 {
 		devices = append(devices, devs...)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(devices) == 0 {
 		return nil, fmt.Errorf("未找到 FFmpeg 可用的音频设备")
 	}
@@ -61,8 +68,8 @@ func ListFFmpegDevices() ([]string, error) {
 }
 
 // listDShowDevices 列出 DirectShow 音频设备
-func listDShowDevices() ([]string, error) {
-	cmd := exec.Command("ffmpeg", "-list_devices", "true", "-f", "dshow", "-i", "dummy")
+func listDShowDevices(ctx context.Context) ([]string, error) {
+	cmd := ffmpegCommand(ctx, "-list_devices", "true", "-f", "dshow", "-i", "dummy")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	cmd.Run() // 预期会失败，但 stderr 中有设备列表
@@ -77,8 +84,8 @@ func listDShowDevices() ([]string, error) {
 }
 
 // listWASAPIDevices 列出 WASAPI 音频设备
-func listWASAPIDevices() ([]string, error) {
-	cmd := exec.Command("ffmpeg", "-list_devices", "true", "-f", "wasapi", "-i", "dummy")
+func listWASAPIDevices(ctx context.Context) ([]string, error) {
+	cmd := ffmpegCommand(ctx, "-list_devices", "true", "-f", "wasapi", "-i", "dummy")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	cmd.Run() // 预期会失败
@@ -93,8 +100,8 @@ func listWASAPIDevices() ([]string, error) {
 }
 
 // listPulseDevices 列出 PulseAudio 设备
-func listPulseDevices() ([]string, error) {
-	cmd := exec.Command("ffmpeg", "-sources", "pulse", "-f", "pulse", "-i", "dummy")
+func listPulseDevices(ctx context.Context) ([]string, error) {
+	cmd := ffmpegCommand(ctx, "-sources", "pulse", "-f", "pulse", "-i", "dummy")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	cmd.Run()
@@ -127,12 +134,15 @@ func findStereoMix(devices []string) string {
 	return ""
 }
 
-// NewFFmpeg 创建 FFmpeg 音频捕获实例
-// 如果 deviceName 为空，自动查找最佳设备
-func NewFFmpeg(deviceName string) (Capture, error) {
+// NewFFmpegContext 创建 FFmpeg 捕获实例。取消 ctx 会终止子进程，解阻塞 Read。
+// 如果 deviceName 为空，自动查找最佳设备。
+func NewFFmpegContext(ctx context.Context, deviceName string) (Capture, error) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		return nil, ErrFFmpegNotFound
+	}
 	// 如果没有指定设备名，自动检测
 	if deviceName == "" {
-		devices, err := ListFFmpegDevices()
+		devices, err := listFFmpegDevices(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("FFmpeg 自动检测设备失败: %w", err)
 		}
@@ -158,8 +168,7 @@ func NewFFmpeg(deviceName string) (Capture, error) {
 		"-",
 	}
 
-	// 尝试用 PulseAudio
-	cmd := exec.Command("ffmpeg", args...)
+	cmd := ffmpegCommand(ctx, args...)
 	logx.Debugf("ffmpeg", "FFmpeg: 命令行 ffmpeg %s", strings.Join(args, " "))
 
 	return &ffmpegCapture{
@@ -168,6 +177,7 @@ func NewFFmpeg(deviceName string) (Capture, error) {
 			Channels:      2,
 			BitsPerSample: 16,
 		},
+		ctx:     ctx,
 		devName: deviceName,
 		cmd:     cmd,
 		doneCh:  make(chan struct{}),
@@ -189,42 +199,31 @@ func (fc *ffmpegCapture) Start() error {
 		return nil
 	}
 
-	// 启动 FFmpeg 子进程
-	stdout, err := fc.cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("创建 stdout pipe 失败: %w", err)
-	}
-	fc.cmd.Stderr = &fc.stderr
-
+	// Let cmd copy stdout into a Go pipe. Closing this reader unblocks Read
+	// on cancellation even if a descendant inherited the child's pipe handles.
+	stdout, writer := io.Pipe()
+	stderr := &ffmpegDiagnostics{}
+	fc.cmd.Stdout = writer
+	fc.cmd.Stderr = stderr
+	fc.cmd.WaitDelay = 600 * time.Millisecond
 	if err := fc.cmd.Start(); err != nil {
+		stdout.Close()
+		writer.Close()
 		return fmt.Errorf("启动 FFmpeg 失败: %w", err)
 	}
 
 	fc.stdout = stdout
+	fc.stopRead = context.AfterFunc(fc.ctx, func() { stdout.Close() })
 	fc.started = true
 	logx.Debugf("ffmpeg", "FFmpeg: 子进程已启动 (PID: %d)", fc.cmd.Process.Pid)
-
-	// 检查 FFmpeg 是否立即退出
-	done := make(chan struct{}, 1)
 	go func() {
-		fc.cmd.Wait()
-		close(fc.doneCh)
-		done <- struct{}{}
-	}()
-
-	// 短暂等待检查 FFmpeg 是否崩溃
-	select {
-	case <-done:
-		stderrStr := fc.stderr.String()
-		if stderrStr != "" {
-			logx.Debugf("ffmpeg", "FFmpeg: stderr 输出: %s", stderrStr)
-			return fmt.Errorf("FFmpeg 启动失败: %s", stderrStr)
+		err := fc.cmd.Wait()
+		if err != nil && stderr.buf.Len() != 0 {
+			err = fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.buf.String()))
 		}
-		return fmt.Errorf("FFmpeg 启动后立即退出")
-	default:
-		logx.Debugf("ffmpeg", "FFmpeg: 启动检查通过")
-	}
-
+		writer.CloseWithError(err)
+		close(fc.doneCh)
+	}()
 	return nil
 }
 
@@ -252,6 +251,7 @@ func (fc *ffmpegCapture) Stop() error {
 		return nil
 	}
 
+	fc.stdout.Close()
 	// 终止 FFmpeg 进程
 	if fc.cmd != nil && fc.cmd.Process != nil {
 		logx.Debugf("ffmpeg", "FFmpeg: 终止子进程 (PID: %d)", fc.cmd.Process.Pid)
@@ -272,12 +272,25 @@ func (fc *ffmpegCapture) Close() error {
 	fc.closed = true
 
 	if fc.cmd != nil && fc.cmd.Process != nil {
+		fc.stopRead()
+		fc.stdout.Close()
 		fc.cmd.Process.Kill()
 		// 等待进程结束
 		<-fc.doneCh
 	}
 
 	return nil
+}
+
+// Preserve the first FFmpeg errors without growing memory for a long stream.
+type ffmpegDiagnostics struct{ buf bytes.Buffer }
+
+func (d *ffmpegDiagnostics) Write(p []byte) (int, error) {
+	const maxBytes = 8192
+	if room := maxBytes - d.buf.Len(); room > 0 {
+		d.buf.Write(p[:min(room, len(p))])
+	}
+	return len(p), nil
 }
 
 // DeviceName 返回当前使用的音频设备名

@@ -138,8 +138,12 @@ try { $commitHash = git rev-parse --short HEAD 2>$null } catch {}
 if (-not $commitHash) { $commitHash = "none" }
 $buildTime = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 $ldflags = "-s -w -X main.version=$gitTag -X main.commit=$commitHash -X main.buildDate=$buildTime"
+$buildTags = @()
+if (Test-Path "internal\webplayer\smtc_embed.dll") {
+    $buildTags += "-tags=smtcembed"
+}
 
-go build -ldflags="$ldflags" -o "$OutputDir\server.exe" ./cmd/server 2>&1
+go build @buildTags -ldflags="$ldflags" -o "$OutputDir\server.exe" ./cmd/server 2>&1
 if (-not $?) {
     Write-Host "❌ server.exe 构建失败" -ForegroundColor $Red
     exit 1

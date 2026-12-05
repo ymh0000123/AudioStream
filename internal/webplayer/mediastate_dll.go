@@ -4,7 +4,6 @@ package webplayer
 
 import (
 	"crypto/sha256"
-	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,7 +19,7 @@ import (
 	"audiostream/internal/logx"
 )
 
-//go:embed smtc_embed.dll
+// smtcDLLData 仅在启用 smtcembed 构建标签时填充。
 var smtcDLLData []byte
 
 // ---- DLL 加载（进程内一次）----
@@ -37,6 +36,10 @@ var (
 
 func loadSmtcDLL() error {
 	smtcOnce.Do(func() {
+		if len(smtcDLLData) == 0 {
+			smtcErr = errors.New("未嵌入 SMTC DLL，请使用构建脚本重新构建")
+			return
+		}
 		// Write DLL to a unique temp path based on content hash
 		// This avoids file locks from previous crashed processes
 		hash := sha256.Sum256(smtcDLLData)

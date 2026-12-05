@@ -91,8 +91,6 @@ type Hub struct {
 	format    capture.Format
 	webFormat capture.Format // 发送给浏览器的格式（始终为 16-bit）
 	upgrader  websocket.Upgrader
-	server    *http.Server
-	addr      string
 	accumBuf  []byte // 累积缓冲区，减少发送频率
 	accMu     sync.Mutex
 	convBuf   []byte // 格式转换缓冲区
@@ -140,7 +138,6 @@ func NewHub(format capture.Format) *Hub {
 			ReadBufferSize:  1024,
 			WriteBufferSize: 65536,
 		},
-		addr:     ":8080",
 		ctx:      ctx,
 		cancel:   cancel,
 		ingest:   make(chan ingestItem, ingestQueueSize),
@@ -755,6 +752,23 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 注册客户端
+	client := &clientConnection{
+		conn:    conn,
+		audio:   make(chan audioFrame, clientAudioQueueSize),
+		control: make(chan outboundMessage, clientControlQueueSize),
+		done:    make(chan struct{}),
+	}
+	h.mu.Lock()
+	if h.ctx.Err() != nil {
+		h.mu.Unlock()
+		conn.Close()
+		return
+	}
+	h.clients[conn] = client
+	count := len(h.clients)
+	h.mu.Unlock()
+
 	// 首先发送音频格式信息（JSON 文本消息）
 	// 始终报告 16-bit，因为 Go 端已经做了格式转换
 	fmtJSON := fmt.Sprintf(
@@ -764,21 +778,10 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	logx.Debugf("webplayer", "WebPlayer: 发送格式给客户端: %s", fmtJSON)
 	conn.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(fmtJSON)); err != nil {
-		conn.Close()
+		h.removeClient(conn)
 		return
 	}
 
-	// 注册客户端
-	client := &clientConnection{
-		conn:    conn,
-		audio:   make(chan audioFrame, clientAudioQueueSize),
-		control: make(chan outboundMessage, clientControlQueueSize),
-		done:    make(chan struct{}),
-	}
-	h.mu.Lock()
-	h.clients[conn] = client
-	count := len(h.clients)
-	h.mu.Unlock()
 	go h.clientWriter(client)
 	go h.pingLoop(client)
 
@@ -812,6 +815,9 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	for {
 		msgType, msg, err := conn.ReadMessage()
 		if err != nil {
+			break
+		}
+		if h.ctx.Err() != nil {
 			break
 		}
 		if msgType == websocket.TextMessage {
@@ -945,33 +951,17 @@ func (h *Hub) HandleStats(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// StartHTTPServer 启动 HTTP 服务器
-func (h *Hub) StartHTTPServer(addr string) error {
-	if addr != "" {
-		h.addr = addr
-	}
-
+// Handler 返回播放器的 HTTP 路由；监听器由调用方管理。
+func (h *Hub) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", h.HandlePage)
 	mux.HandleFunc("/icon.svg", h.HandleIcon)
 	mux.HandleFunc("/ws", h.HandleWS)
 	mux.HandleFunc("/stats", h.HandleStats)
-
-	h.server = &http.Server{
-		Addr:    h.addr,
-		Handler: mux,
-	}
-
-	log.Printf("[WebPlayer] 🌐 Web 播放器已启动: http://%s", h.addr)
-	log.Printf("[WebPlayer]    连接后打开浏览器访问 http://localhost%s", h.addr)
-
-	if err := h.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		return err
-	}
-	return nil
+	return mux
 }
 
-// Stop 关闭 HTTP 服务器并取消所有轮询goroutine
+// Stop 停止处理和轮询，并关闭 WebSocket 客户端。
 func (h *Hub) Stop() error {
 	// 取消 context：触发媒体状态轮询与 processLoop 退出。
 	h.cancel()
@@ -983,8 +973,5 @@ func (h *Hub) Stop() error {
 		h.removeClient(client.conn)
 	}
 
-	if h.server != nil {
-		return h.server.Close()
-	}
 	return nil
 }

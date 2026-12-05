@@ -5,19 +5,23 @@ Real-time PC audio streaming tool. Captures system audio output (speaker) on one
 ## Build / Test / Lint
 
 ```powershell
-# Build (CGO required for WASAPI COM bindings)
-$env:CGO_ENABLED='1'
+# Build the Windows CLI without a C compiler (no embedded SMTC DLL)
+$env:CGO_ENABLED='0'
 go build -ldflags='-s -w' -o server.exe ./cmd/server
 
 # Windows convenience script
 .\build.ps1
 
-# No test files exist yet.
+# Windows Wails desktop sender (WebView2 runtime required to run)
+.\build-desktop.ps1
+
+# Tests
+go test ./...
 # Lint equivalent:
 go vet ./...
 ```
 
-**Gotcha**: CGO is mandatory on Windows. The `go-ole` and `go-wca` libraries call into the Windows COM API via CGO. Builds **will fail** without `CGO_ENABLED=1` and a working GCC/Clang toolchain (MinGW-w64 recommended).
+Windows WASAPI and the Wails desktop sender support pure Go builds. The existing `build.ps1` also handles the optional native SMTC DLL; the desktop build does not bundle or enable SMTC.
 
 ## Architecture
 
@@ -40,7 +44,9 @@ Data flow: **system audio → Capture interface → WebSocket → Browser AudioC
 
 | Path | Responsibility |
 |------|---------------|
-| `cmd/server/main.go` | Server entry: flags, capture init, background capture goroutine, Web server |
+| `cmd/server/main.go` | CLI entry: flags, terminal QR code, signal handling |
+| `cmd/desktop/` | Windows Wails sender control panel and embedded frontend |
+| `internal/stream/` | Capture and web streaming lifecycle shared by CLI and desktop |
 | `internal/capture/` | `Capture` interface + 3 implementations |
 | `internal/capture/capture.go` | `Capture` interface (`Format`, `Start`, `Read`, `Stop`, `Close`), `Format` struct, `NewLoopback()` factory |
 | `internal/capture/wasapi.go` | Windows WASAPI loopback via go-wca. **Requires `runtime.LockOSThread()`** for COM thread affinity |
@@ -74,11 +80,14 @@ type Capture interface {
 - Server uses `log.Fatalf` for startup errors, `log.Printf` for runtime errors
 
 ### COM thread affinity (critical)
-Functions in `wasapi.go` **must** call `runtime.LockOSThread()` before `ole.CoInitializeEx()` and `runtime.UnlockOSThread()` before `Close()` returns. All COM operations (`GetDefaultAudioEndpoint`, `Activate`, `GetMixFormat`, `Initialize`, `GetBufferSize`, `GetService`, `Start`, `Stop`, `Read`, `Release`) must execute on the same OS thread. The capture goroutine inherits this locked thread from `newLoopback()`.
+Functions in `wasapi.go` **must** call `runtime.LockOSThread()` before `ole.CoInitializeEx()` and `runtime.UnlockOSThread()` before `Close()` returns. All COM operations (`GetDefaultAudioEndpoint`, `Activate`, `GetMixFormat`, `Initialize`, `GetBufferSize`, `GetService`, `Start`, `Stop`, `Read`, `Release`) must execute on the same OS thread. `internal/stream.Run` keeps capture startup, reads, and cleanup on the same goroutine.
+
+### Drain all pending packets per `Read` (critical)
+`Read` returns **every packet currently queued**, not one packet (`drainPackets`). WASAPI wakeups follow the *engine* period while packets are cut at the *device* period; when the device period is shorter (another app opened a low-latency stream — measured 7.3ms vs 10ms), consuming one packet per wakeup falls permanently behind and the engine silently overwrites the backlog. Symptom: capture real-time factor pinned at 0.73x in the heartbeat, audible periodic drop-outs. Never return a partial packet — if it does not fit, leave it queued for the next call.
 
 ### WebSocket protocol
 1. Server sends JSON format: `{"type":"format","sample_rate":...,"channels":...,"bits_per_sample":16}`
-2. Server sends binary 16-bit PCM frames (one capture block ≈10ms per message, shipped immediately — no fixed-size packetization wait)
+2. Server sends binary 16-bit PCM frames (one `Read` — one or more WASAPI packets; ~7–30ms typical, bounded by the read buffer) shipped immediately — no fixed-size packetization wait
 3. Server pushes media state JSON (500ms poll): `{"type":"state","playing":...,"muted":...}` — `muted` 为默认渲染端点静音状态
 4. Server keeps a **real-time timeline** and pushes silence for every moment it has no audio: `{"type":"silence_skipped","ms":N}`. Two sources of "no audio" are covered by the same mechanism — 静音门控丢弃静音块，以及**引擎空闲**（系统完全不出声时 WASAPI 的 `Read` 直接返回 0 字节，一个包都不产生）。**时间轴只按内容时长前进**（`streamTimeline.advance(dur)` 累加，绝不以「读取时刻」为锚点）：读停滞后 WASAPI 会把积压内容一次性吐出来，那段数据的读取时刻已经是 now，锚定 now 等于把同一段时间算两遍，客户端缓冲被撑高（实测 120ms → 793ms）到上限硬切，听感「莫名其妙静一下」。时间轴落后真实时间的部分才补静音（`streamTimeline.padTo`）：静音块被门控丢弃时每块都补，读不到数据时由 20ms 看门狗在超过 80ms 无读入后接管；补的通知攒够 20ms 发一条（否则 100 条/秒的控制消息会把队列塞满、丢掉补偿）。客户端收到后向播放缓冲注入等量静音（见 `internal/webplayer/player.html` 的 `feedSilence`）。**补静音的分块必须远小于浏览器缓冲（默认 120ms）**：500ms 一块时客户端要空等 500ms 才收到第一批注入，缓冲先被抽干；随后一次性塞入 500ms 静音，水位涨到 ~1s，恢复播放时被 `trimBacklog` 硬切回目标——切点落在音乐起始处，听感就是「跳过」。实测口径：`cmd/server` 下的探针式验证看「音频ms + 静音ms ≈ 墙钟」，正常应稳定在 ±10ms 以内；缺口持续变大就是这条时间轴出问题了
 5. Client text commands: `{"type":"command","action":"play_pause|previous|next|seek_to|set_volume|get_state|set_bitrate|set_mute",...}`；`set_mute` 携带 `"mute":true|false`，静音电脑扬声器（loopback 采集在端点静音之前，串流不受影响，见 `internal/webplayer/endpointmute.go`）
@@ -129,7 +138,7 @@ Client-side stutter triage lives in the same panel:
 
 1. **WASAPI captures at system mixer format** — often 96kHz 32-bit float, not the 48kHz 16-bit mentioned in the README. The webplayer hub auto-converts 32→16 bit.
 
-2. **No tests exist** — adding tests is high value. The `Capture` interface is mockable directly.
+2. **Capture lifecycle is testable** — the `Capture` interface is mockable directly; `internal/stream/service_test.go` covers startup and shutdown.
 
 3. **Dependencies are version-pinned** in `go.mod`. Update via `go get -u` and commit `go.sum`.
 

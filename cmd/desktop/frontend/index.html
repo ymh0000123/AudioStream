@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AudioStream</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="masthead">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 36 36" fill="none" aria-hidden="true"><path d="M8 16v4m5-8v12m5-16v20m5-16v12m5-8v4" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/></svg>
+        <div><h1>AudioStream</h1><span>系统音频串流</span></div>
+      </div>
+      <span class="environment">WINDOWS / 发送端</span>
+    </header>
+
+    <section class="overview" aria-labelledby="status-title">
+      <div>
+        <span class="eyebrow">串流状态</span>
+        <h2 id="status-title" class="state" data-state="idle" aria-live="polite"><span class="dot" aria-hidden="true"></span><span id="state-label">等待启动</span></h2>
+      </div>
+      <dl class="metrics">
+        <div><dt>连接设备</dt><dd id="clients">—</dd></div>
+        <div><dt>采集格式</dt><dd id="format">—</dd></div>
+      </dl>
+    </section>
+
+    <p id="error" class="alert" role="alert" hidden></p>
+
+    <div class="dashboard">
+      <section class="panel" aria-labelledby="settings-title">
+        <h2 id="settings-title">采集设置</h2>
+        <p>选择音频来源，启动后将向局域网设备发送音频。</p>
+        <form id="settings">
+          <fieldset id="fields">
+            <label for="backend">采集后端</label>
+            <select id="backend">
+              <option value="wasapi">WASAPI · 默认扬声器</option>
+              <option value="ffmpeg">FFmpeg · 音频输入设备</option>
+            </select>
+            <div id="device-field" hidden>
+              <label for="device">FFmpeg 设备名</label>
+              <input id="device" type="text" placeholder="例如：立体声混音（请填完整名称）" autocomplete="off" aria-describedby="device-help">
+              <small id="device-help">输入设备可能是麦克风。用 <code>server.exe -list-devices</code> 查看设备名。</small>
+            </div>
+            <label for="port">监听端口</label>
+            <input id="port" type="number" min="1" max="65535" step="1" value="8080" required>
+          </fieldset>
+          <button id="toggle" class="primary" type="submit">启动串流</button>
+        </form>
+      </section>
+
+      <section class="panel connection" aria-labelledby="connection-title">
+        <h2 id="connection-title">连接播放设备</h2>
+        <p id="connection-hint">启动后，手机与电脑连接同一网络即可扫码收听。</p>
+        <div class="qr-slot">
+          <img id="qr" width="128" height="128" alt="局域网播放地址二维码" hidden>
+          <div id="qr-placeholder" class="qr-placeholder" aria-hidden="true"><svg viewBox="0 0 48 48" fill="none"><path d="M8 18V8h10m12 0h10v10m0 12v10H30m-12 0H8V30m10-12h12v12H18z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+        </div>
+        <output id="address" class="address">未生成播放地址</output>
+        <div class="actions">
+          <button id="copy" type="button" disabled>复制地址</button>
+          <button id="open" type="button" disabled>打开本机播放器</button>
+        </div>
+        <span id="action-feedback" class="sr-only" role="status"></span>
+      </section>
+    </div>
+    <footer>仅在可信局域网使用。关闭窗口后串流在托盘中继续运行；可从托盘菜单退出。</footer>
+  </main>
+</body>
+</html>

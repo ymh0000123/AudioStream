@@ -240,6 +240,111 @@ func (wl *wasapiLoopback) closeEventHandle() {
 	wl.eventDriven = false
 }
 
+// waitPacket 等到「至少有一包可读」，返回 false 表示超时且确实没有数据（引擎空闲）。
+// 事件驱动优先；事件没来但已有数据时降级为 1ms 低间隔轮询。
+func (wl *wasapiLoopback) waitPacket() (bool, error) {
+	if wl.eventDriven {
+		result, err := windows.WaitForSingleObject(wl.eventHandle, 100)
+		if err != nil {
+			return false, fmt.Errorf("等待 WASAPI 事件失败: %w", err)
+		}
+		if result == uint32(windows.WAIT_TIMEOUT) {
+			var framesAvailable uint32
+			if err := wl.captureCli.GetNextPacketSize(&framesAvailable); err != nil {
+				return false, fmt.Errorf("获取下一个包大小失败: %w", err)
+			}
+			if framesAvailable == 0 {
+				return false, nil
+			}
+			wl.eventDriven = false
+			logx.Debugf("wasapi", "WASAPI: 事件未触发但已有数据，切换为低间隔轮询")
+		} else if result != windows.WAIT_OBJECT_0 {
+			return false, fmt.Errorf("WASAPI 事件等待返回异常状态: 0x%X", result)
+		}
+		return true, nil
+	}
+
+	deadline := time.Now().Add(100 * time.Millisecond)
+	for {
+		var framesAvailable uint32
+		if err := wl.captureCli.GetNextPacketSize(&framesAvailable); err != nil {
+			return false, fmt.Errorf("获取下一个包大小失败: %w", err)
+		}
+		if framesAvailable > 0 {
+			return true, nil
+		}
+		if time.Now().After(deadline) {
+			return false, nil
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// drainPackets 把缓冲区里所有已就绪的包一次取走，写进 dst，返回累计字节数。
+// 关键：一次唤醒只取一包会永久落后。WASAPI 的唤醒节奏由音频引擎周期决定，
+// 而包是按设备周期切分的；设备周期比引擎周期小时（例如别的程序起了低延迟流，
+// 设备周期降到 ~7.3ms、引擎仍 ~10ms 唤醒一次），每次唤醒只取一包就等于每
+// 100ms 丢 27ms 音频——引擎缓冲被追平后直接覆盖，采集实时因子掉到 0.73，
+// 听感是音乐里周期性「静一下」。dst 放不下时留到下一次 Read，绝不丢包。
+func (wl *wasapiLoopback) drainPackets(dst []byte) (int, error) {
+	total := 0
+	for {
+		var framesAvailable uint32
+		if err := wl.captureCli.GetNextPacketSize(&framesAvailable); err != nil {
+			if total > 0 {
+				return total, nil
+			}
+			return 0, fmt.Errorf("获取下一个包大小失败: %w", err)
+		}
+		if framesAvailable == 0 {
+			return total, nil
+		}
+
+		dataSize := int(framesAvailable) * int(wl.blockAlign)
+		if total+dataSize > len(dst) {
+			if total == 0 {
+				return 0, fmt.Errorf("缓冲区太小: 需要 %d, 只有 %d", dataSize, len(dst))
+			}
+			// 剩余空间不够整包：本次先返回，包留在队列里等下一次 Read。
+			return total, nil
+		}
+
+		var buffer *byte
+		var framesRead uint32
+		var flags uint32
+		var devicePosition uint64
+		var qpcPosition uint64
+		if err := wl.captureCli.GetBuffer(&buffer, &framesRead, &flags, &devicePosition, &qpcPosition); err != nil {
+			if total > 0 {
+				return total, nil
+			}
+			return 0, fmt.Errorf("读取音频缓冲区失败: %w", err)
+		}
+
+		n := int(framesRead) * int(wl.blockAlign)
+		if n <= 0 || total+n > len(dst) {
+			// 包长为 0（防死循环）或实际长于登记值（防御性，正常不会发生）：
+			// 归还这一个包后收工，本轮已取到的数据照常返回。
+			wl.captureCli.ReleaseBuffer(framesRead)
+			return total, nil
+		}
+		// WASAPI 的 SILENT 标志表示这段帧仍占用真实播放时长，只是数据指针不可信。
+		// 写成等长零 PCM，让上层能保持时间线连续；0 字节仅表示当前没有可读包。
+		const AUDCLNT_BUFFERFLAGS_SILENT = 0x1
+		if flags&AUDCLNT_BUFFERFLAGS_SILENT != 0 {
+			clear(dst[total : total+n])
+			logx.DebugfEvery("wasapi.silentflag", 2*time.Second, "wasapi", "WASAPI: 静音缓冲区 %d 帧 (flags=0x%X)", framesRead, flags)
+		} else if buffer != nil {
+			copy(dst[total:total+n], unsafe.Slice(buffer, n))
+		}
+
+		if err := wl.captureCli.ReleaseBuffer(framesRead); err != nil {
+			return total + n, fmt.Errorf("释放音频缓冲区失败: %w", err)
+		}
+		total += n
+	}
+}
+
 func (wl *wasapiLoopback) Read(data []byte) (int, error) {
 	wl.mu.Lock()
 	if wl.closed || !wl.started {
@@ -248,105 +353,14 @@ func (wl *wasapiLoopback) Read(data []byte) (int, error) {
 	}
 	wl.mu.Unlock()
 
-	var framesAvailable uint32
-	if wl.eventDriven {
-		result, err := windows.WaitForSingleObject(wl.eventHandle, 100)
-		if err != nil {
-			return 0, fmt.Errorf("等待 WASAPI 事件失败: %w", err)
-		}
-		if result == uint32(windows.WAIT_TIMEOUT) {
-			if err := wl.captureCli.GetNextPacketSize(&framesAvailable); err != nil {
-				return 0, fmt.Errorf("获取下一个包大小失败: %w", err)
-			}
-			if framesAvailable == 0 {
-				return 0, nil
-			}
-			wl.eventDriven = false
-			logx.Debugf("wasapi", "WASAPI: 事件未触发但已有数据，切换为低间隔轮询")
-		}
-		if result != windows.WAIT_OBJECT_0 {
-			return 0, fmt.Errorf("WASAPI 事件等待返回异常状态: 0x%X", result)
-		}
-	} else {
-		deadline := time.Now().Add(100 * time.Millisecond)
-		for {
-			if err := wl.captureCli.GetNextPacketSize(&framesAvailable); err != nil {
-				return 0, fmt.Errorf("获取下一个包大小失败: %w", err)
-			}
-			if framesAvailable > 0 {
-				break
-			}
-			if time.Now().After(deadline) {
-				return 0, nil
-			}
-			time.Sleep(time.Millisecond)
-		}
+	ok, err := wl.waitPacket()
+	if err != nil {
+		return 0, err
 	}
-
-	if framesAvailable == 0 {
-		if err := wl.captureCli.GetNextPacketSize(&framesAvailable); err != nil {
-			return 0, fmt.Errorf("获取下一个包大小失败: %w", err)
-		}
-		if framesAvailable == 0 {
-			return 0, nil
-		}
+	if !ok {
+		return 0, nil
 	}
-
-	// 读取数据
-	var buffer *byte
-	var framesRead uint32
-	var flags uint32
-	var devicePosition uint64
-	var qpcPosition uint64
-
-	if err := wl.captureCli.GetBuffer(
-		&buffer,
-		&framesRead,
-		&flags,
-		&devicePosition,
-		&qpcPosition,
-	); err != nil {
-		return 0, fmt.Errorf("读取音频缓冲区失败: %w", err)
-	}
-
-	// WASAPI 的 SILENT 标志表示这段帧仍占用真实播放时长，只是数据指针不可信。
-	// 返回等长零 PCM，让上层能保持时间线连续；0 字节仅表示当前没有可读包。
-	const AUDCLNT_BUFFERFLAGS_SILENT = 0x1
-	if flags&AUDCLNT_BUFFERFLAGS_SILENT != 0 {
-		dataSize := framesRead * wl.blockAlign
-		if len(data) < int(dataSize) {
-			wl.captureCli.ReleaseBuffer(framesRead)
-			return 0, fmt.Errorf("缓冲区太小: 需要 %d, 只有 %d", dataSize, len(data))
-		}
-		clear(data[:dataSize])
-		if err := wl.captureCli.ReleaseBuffer(framesRead); err != nil {
-			return 0, fmt.Errorf("释放静音缓冲区失败: %w", err)
-		}
-		logx.DebugfEvery("wasapi.silentflag", 2*time.Second, "wasapi", "WASAPI: 静音缓冲区 %d 帧 (flags=0x%X)", framesRead, flags)
-		return int(dataSize), nil
-	}
-
-	// 计算数据大小
-	dataSize := framesRead * wl.blockAlign
-
-	// 检查是否有足够空间
-	if len(data) < int(dataSize) {
-		wl.captureCli.ReleaseBuffer(framesRead)
-		return 0, fmt.Errorf("缓冲区太小: 需要 %d, 只有 %d", dataSize, len(data))
-	}
-
-	// 复制数据到输出缓冲区
-	if buffer != nil && dataSize > 0 {
-		src := unsafe.Slice(buffer, dataSize)
-		copy(data, src)
-	}
-
-	// 释放缓冲区
-	if err := wl.captureCli.ReleaseBuffer(framesRead); err != nil {
-		return 0, fmt.Errorf("释放音频缓冲区失败: %w", err)
-	}
-
-	return int(dataSize), nil
+	return wl.drainPackets(data)
 }
 
 func (wl *wasapiLoopback) Stop() error {

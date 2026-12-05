@@ -4,6 +4,14 @@
 
 ## [未发布]
 
+## [v1.4.0] - 2026-12-05
+
+### ✨ 新增
+
+- **Windows 桌面版**：`AudioStream.exe` 提供 Wails 控制面板，可启停串流、切换 WASAPI / FFmpeg、设置监听端口并查看连接数；同一局域网的手机可扫码打开网页播放器。
+- **托盘后台运行**：关闭窗口不打断串流，单击托盘图标恢复窗口，右键「退出」停止串流并释放端口。
+- GitHub Actions 自动构建桌面版；正式发布同时提供 `AudioStream.exe` 和命令行版 `server.exe`。桌面版运行需要 Microsoft Edge WebView2 Runtime。
+
 ### 🐛 修复
 
 - **采集侧丢音频：一次唤醒只取一个 WASAPI 包**（实测定位，采集实时因子 0.73x）
@@ -145,7 +153,8 @@
 
 ---
 
-[Unreleased]: https://github.com/ymh0000123/AudioStream/compare/v1.3.1...HEAD
+[Unreleased]: https://github.com/ymh0000123/AudioStream/compare/v1.4.0...HEAD
+[v1.4.0]: https://github.com/ymh0000123/AudioStream/compare/v1.3.1...v1.4.0
 [v1.3.1]: https://github.com/ymh0000123/AudioStream/compare/v1.3.0...v1.3.1
 [v1.3.0]: https://github.com/ymh0000123/AudioStream/compare/v1.2.1...v1.3.0
 [v1.2.1]: https://github.com/ymh0000123/AudioStream/compare/v1.2.0...v1.2.1

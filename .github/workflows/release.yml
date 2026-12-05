@@ -62,9 +62,16 @@ jobs:
       - name: Build server.exe
         env:
           CGO_ENABLED: 1
-        run: go build -ldflags="-s -w -X main.version=${{ steps.version.outputs.tag }} -X main.commit=${{ steps.version.outputs.hash }} -X main.buildDate=${{ github.event.release.created_at }}" -o server.exe ./cmd/server
+        run: go build -tags=smtcembed -ldflags="-s -w -X main.version=${{ steps.version.outputs.tag }} -X main.commit=${{ steps.version.outputs.hash }} -X main.buildDate=${{ github.event.release.created_at }}" -o server.exe ./cmd/server
+
+      - name: Build AudioStream.exe
+        shell: pwsh
+        run: .\build-desktop.ps1 -OutputDir .\dist
 
       - name: Upload to Release
         uses: softprops/action-gh-release@v2
         with:
-          files: server.exe
+          files: |
+            server.exe
+            dist/AudioStream.exe
+          fail_on_unmatched_files: true

@@ -42,6 +42,8 @@
 
 点击窗口右上角的「×」会隐藏到 Windows 通知区域，串流不会停止。单击托盘里的 AudioStream 图标，或右键选择「打开 AudioStream」，即可恢复窗口。如果没看到图标，请查看任务栏时钟旁的「^」隐藏图标菜单。右键选择「退出」会停止串流并退出程序。
 
+新发布的 [GitHub Release](https://github.com/ymh0000123/AudioStream/releases) 会附带桌面版 `AudioStream.exe` 和命令行版 `server.exe`。也可以在 [Actions 构建记录](https://github.com/ymh0000123/AudioStream/actions/workflows/build.yml) 的 Artifacts 中下载 `audiostream-desktop-windows`。
+
 从源码构建：在项目目录运行以下命令（需要 Go 1.24+；不需要 Node.js、Wails CLI 或 C 编译器）：
 
 ```powershell

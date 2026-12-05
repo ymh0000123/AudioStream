@@ -66,7 +66,11 @@ jobs:
       - name: Build server.exe
         env:
           CGO_ENABLED: 1
-        run: go build -ldflags="-s -w" -o server.exe ./cmd/server
+        run: go build -tags=smtcembed -ldflags="-s -w" -o server.exe ./cmd/server
+
+      - name: Build AudioStream.exe
+        shell: pwsh
+        run: .\build-desktop.ps1 -OutputDir .\dist
 
       - name: Test
         run: go test -timeout 60s ./...
@@ -80,4 +84,11 @@ jobs:
         with:
           name: server-windows
           path: server.exe
+          if-no-files-found: error
+
+      - name: Upload AudioStream.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: audiostream-desktop-windows
+          path: dist/AudioStream.exe
           if-no-files-found: error
